@@ -1,6 +1,11 @@
 name: Build a Go library
 on:
   workflow_call:
+    inputs:
+      golangci_lint_version:
+        description: "golangci-lint version. A v1.x value keeps the v6 action; a v2.x value switches to the v9 action (v2.15.0 for go 1.27)"
+        type: string
+        default: "v1.62.2"
     outputs:
       new-version:
         description: "The new library version"
@@ -47,9 +52,16 @@ jobs:
       - name: Run tests
         run: make test
       - name: Run linter
+        if: ${{ startsWith(inputs.golangci_lint_version, 'v1.') }}
         uses: golangci/golangci-lint-action@v6
         with:
-          version: v1.62.2
+          version: ${{ inputs.golangci_lint_version }}
+          args: --timeout=10m
+      - name: Run linter (golangci-lint v2)
+        if: ${{ !startsWith(inputs.golangci_lint_version, 'v1.') }}
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ inputs.golangci_lint_version }}
           args: --timeout=10m
       - name: Generate Version
         id: version
