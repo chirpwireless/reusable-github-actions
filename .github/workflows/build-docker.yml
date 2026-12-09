@@ -25,6 +25,11 @@ on:
         type: string
         required: false
         default: ""
+      check_name:
+        description: "Name of the commit check that carries the version; a second image of one repository needs its own, read by deploy-helmfile.yml extra_versions"
+        type: string
+        required: false
+        default: "chirp:version"
     outputs:
       new-version:
         description: "The new service version"
@@ -84,6 +89,7 @@ jobs:
         with:
           commit-sha: ${{ github.event.pull_request.head.sha || github.sha }}
           build-version: ${{ needs.generate-version.outputs.service-version }}
+          check-name: ${{ inputs.check_name }}
 
   publish-release:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
