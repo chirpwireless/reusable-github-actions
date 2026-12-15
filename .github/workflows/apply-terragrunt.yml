@@ -1,0 +1,178 @@
+name: Apply Terragrunt after merge
+# Applies the Terragrunt units a merged commit changed, on the self-hosted runners that reach the cluster's private API.
+# Write keys come per job: GitHub OIDC to Vault (role bound to the caller's repository and main) and to an AWS role for the state.
+# A plan that deletes or replaces an object the caller lists as protected is not applied: the job stops and names it.
+on:
+  workflow_call:
+    inputs:
+      units_root:
+        description: "Folder of the environment's units, e.g. live/chirp-non-prod/fsn1/dev"
+        type: string
+        required: true
+      module_roots:
+        description: "Space-separated folders whose change touches every unit under units_root, e.g. modules/hetzner"
+        type: string
+        default: "modules"
+      image:
+        description: "Apply image (terraform, terragrunt and the provider mirror), by digest"
+        type: string
+        required: true
+      runner_group:
+        description: "Self-hosted runner group that reaches the cluster"
+        type: string
+        required: true
+      vault_url:
+        type: string
+        required: true
+      vault_role:
+        description: "Vault JWT role bound to this repository and refs/heads/main"
+        type: string
+        required: true
+      vault_secrets:
+        description: "Vault paths and keys to export, hashicorp/vault-action format (one per line: <path> <key> | <ENV>)"
+        type: string
+        required: true
+      aws_role_arn:
+        description: "AWS role for the Terraform state, trusted for this repository and refs/heads/main"
+        type: string
+        required: true
+      aws_region:
+        type: string
+        default: "eu-central-1"
+      protected_file:
+        description: "File in the caller's repository: one address prefix or resource type per line; their delete or replace stops the job"
+        type: string
+        default: ".github/terraform-protected.txt"
+
+permissions: {}
+
+jobs:
+  apply:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: ${{ inputs.runner_group }}
+    container: ${{ inputs.image }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: apply-terragrunt-${{ github.repository }}-${{ inputs.units_root }}
+      cancel-in-progress: false
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TG_NON_INTERACTIVE: "true"
+      TG_NO_COLOR: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Units the merge changed
+        id: units
+        env:
+          UNITS_ROOT: ${{ inputs.units_root }}
+          MODULE_ROOTS: ${{ inputs.module_roots }}
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          all=$(find "$UNITS_ROOT" -name terragrunt.hcl -not -path '*/.terragrunt-cache/*' -printf '%h\n' | sort)
+          units=""
+          for m in $MODULE_ROOTS; do
+            if grep -q "^$m/" <<<"$changed"; then units="$all"; break; fi
+          done
+          if [ -z "$units" ]; then
+            for u in $all; do
+              while IFS= read -r f; do
+                d=$(dirname "$f"); [ "$d" = . ] && d=""
+                # a file of the unit, or an HCL file on its path (root.hcl, project.hcl, env.hcl), which the unit reads
+                case "$f" in
+                  "$u"/*) units="$units"$'\n'"$u"; break ;;
+                  *.hcl) case "$u/" in "${d:+$d/}"*) units="$units"$'\n'"$u"; break ;; esac ;;
+                esac
+              done <<<"$changed"
+            done
+          fi
+          units=$(sed '/^$/d' <<<"$units" | sort -u)
+          { echo "list<<EOF"; echo "$units"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          [ -n "$units" ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
+          printf 'Units changed by %s:\n%s\n' "$GITHUB_SHA" "${units:-none}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: State credentials (AWS role by OIDC)
+        if: steps.units.outputs.any == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Write keys (Vault by OIDC)
+        if: steps.units.outputs.any == 'true'
+        uses: hashicorp/vault-action@v3
+        with:
+          url: ${{ inputs.vault_url }}
+          method: jwt
+          role: ${{ inputs.vault_role }}
+          secrets: ${{ inputs.vault_secrets }}
+
+      - name: Plan
+        if: steps.units.outputs.any == 'true'
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
+          done <<<"$UNITS"
+
+      - name: Stop on protected deletes and replaces
+        if: steps.units.outputs.any == 'true'
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          PROTECTED: ${{ inputs.protected_file }}
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import json, os, sys
+          prot = [l.strip() for l in open(os.environ["PROTECTED"]) if l.strip() and not l.startswith("#")] if os.path.exists(os.environ["PROTECTED"]) else []
+          hits, summary = [], []
+          for u in filter(None, os.environ["UNITS"].splitlines()):
+              p = json.load(open(os.path.join(u, "plan.json")))
+              for rc in p.get("resource_changes") or []:
+                  a = (rc.get("change") or {}).get("actions") or []
+                  if a in (["no-op"], ["read"]):
+                      continue
+                  summary.append("%s: %s %s" % (u, "+".join(a), rc["address"]))
+                  if "delete" in a and any(rc["address"].startswith(x) or rc.get("type") == x for x in prot):
+                      hits.append("%s: %s %s" % (u, "+".join(a), rc["address"]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("Planned changes (addresses only):\n" + ("\n".join(summary) or "none") + "\n")
+              if hits:
+                  f.write("Not applied: delete or replace of protected objects needs the owner's approval:\n" + "\n".join(hits) + "\n")
+          if hits:
+              print("refused: delete or replace of protected objects: " + "; ".join(hits[:20]))
+              sys.exit(1)
+          EOF
+
+      - name: Apply the plan
+        if: steps.units.outputs.any == 'true'
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            (cd "$u" && terragrunt apply -lock-timeout=5m tfplan)
+          done <<<"$UNITS"
+
+      - name: The next plan is empty
+        if: steps.units.outputs.any == 'true'
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            (cd "$u" && terragrunt plan -detailed-exitcode -lock-timeout=5m >/dev/null) || { echo "after apply $u still plans changes"; exit 1; }
+          done <<<"$UNITS"
