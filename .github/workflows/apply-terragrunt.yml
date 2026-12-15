@@ -1,7 +1,7 @@
 name: Apply Terragrunt after merge
 # Brings the listed units to what main holds, on the self-hosted runners that reach the cluster's private API: every listed unit is
 # planned, and those whose plan is not empty are applied. Write keys come per job by GitHub OIDC (Vault and AWS roles bound to the caller's
-# repository at main and to this workflow at main). A plan that deletes or replaces anything but the allowed types is not applied at all.
+# repository at main; the runner group admits only this workflow at main). A delete or replace outside the allowed types is not applied.
 on:
   workflow_call:
     inputs:
@@ -21,7 +21,7 @@ on:
         type: string
         default: "jwt-github"
       vault_role:
-        description: "Vault JWT role bound to aud=vault, sub repo:<caller>:ref:refs/heads/main and this workflow's job_workflow_ref at refs/heads/main"
+        description: "Vault JWT role bound to aud=vault and sub repo:<caller>:ref:refs/heads/main"
         type: string
         required: true
       vault_secrets:
