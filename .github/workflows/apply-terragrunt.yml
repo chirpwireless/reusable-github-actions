@@ -1,18 +1,14 @@
 name: Apply Terragrunt after merge
-# Brings the units of one environment to what main holds, on the self-hosted runners that reach the cluster's private API: every unit is
+# Brings the listed units to what main holds, on the self-hosted runners that reach the cluster's private API: every listed unit is
 # planned, and those whose plan is not empty are applied. Write keys come per job by GitHub OIDC (Vault and AWS roles bound to the caller's
 # repository at main and to this workflow at main). A plan that deletes or replaces anything but the allowed types is not applied at all.
 on:
   workflow_call:
     inputs:
-      units_root:
-        description: "Folder of the environment's units, e.g. live/chirp-non-prod/fsn1/dev"
+      units:
+        description: "Space-separated unit folders this workflow plans and applies, e.g. live/chirp-non-prod/fsn1/dev/edge-admission; no other unit is touched"
         type: string
         required: true
-      exclude_units:
-        description: "Space-separated units under units_root this workflow never plans or applies"
-        type: string
-        default: ""
       runner:
         description: "Runner scale set for this workflow alone; its image holds terraform, terragrunt and the provider mirror, and it reaches the cluster, the cloud API, the state and Vault"
         type: string
@@ -29,7 +25,7 @@ on:
         type: string
         required: true
       vault_secrets:
-        description: "hashicorp/vault-action secrets (<path> <key> | <ENV> ;); must export SSH_PRIVATE_KEY, which the job writes to ~/.ssh/hetzner.chirp"
+        description: "hashicorp/vault-action secrets (<path> <key> | <ENV> ;); an exported SSH_PRIVATE_KEY is written to ~/.ssh/hetzner.chirp"
         type: string
         required: true
       aws_role_arn:
@@ -68,18 +64,19 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Units of the environment
+      - name: The listed units
         id: units
         env:
-          UNITS_ROOT: ${{ inputs.units_root }}
-          EXCLUDE: ${{ inputs.exclude_units }}
+          UNITS: ${{ inputs.units }}
         run: |
           set -euo pipefail
-          units=$(find "$UNITS_ROOT" -name terragrunt.hcl -not -path '*/.terragrunt-cache/*' -printf '%h\n' | sort)
-          for x in $EXCLUDE; do units=$(grep -vx -- "$x" <<<"$units" || true); done
-          [ -n "$units" ] || { echo "no units under $UNITS_ROOT"; exit 1; }
+          units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
+          [ -n "$units" ] || { echo "no units listed"; exit 1; }
+          while IFS= read -r u; do
+            [[ $u =~ ^[A-Za-z0-9_./-]+$ && $u != *..* && -f "$u/terragrunt.hcl" ]] || { echo "not a unit of this repository: $u"; exit 1; }
+          done <<<"$units"
           { echo "list<<UNITS_EOF"; echo "$units"; echo "UNITS_EOF"; } >> "$GITHUB_OUTPUT"
-          printf 'Units of %s at %s:\n%s\n' "$UNITS_ROOT" "$GITHUB_SHA" "$units" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Units at %s:\n%s\n' "$GITHUB_SHA" "$units" >> "$GITHUB_STEP_SUMMARY"
 
       - name: State credentials (AWS role by OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -97,13 +94,15 @@ jobs:
           jwtGithubAudience: vault
           secrets: ${{ inputs.vault_secrets }}
 
-      - name: Key files (SSH key of the cluster module, in-cluster kubeconfig)
+      - name: Key files (in-cluster kubeconfig; the SSH key of the cluster module when given)
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/hetzner.chirp"
-          ssh-keygen -y -f "$HOME/.ssh/hetzner.chirp" > "$HOME/.ssh/hetzner.chirp.pub"
+          if [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+            mkdir -p "$HOME/.ssh"
+            printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/hetzner.chirp"
+            ssh-keygen -y -f "$HOME/.ssh/hetzner.chirp" > "$HOME/.ssh/hetzner.chirp.pub"
+          fi
           # the admission units reach the cluster as the runner pod's own service account (a narrow role), not an admin kubeconfig
           sa=/var/run/secrets/kubernetes.io/serviceaccount
           printf '%s\n' 'apiVersion: v1' 'kind: Config' \
