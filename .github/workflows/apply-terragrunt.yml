@@ -1,0 +1,241 @@
+name: Apply Terragrunt after merge
+# Brings the listed units to what main holds, on the self-hosted runners that reach the cluster's private API: every listed unit is
+# planned, and those whose plan is not empty are applied. Write keys come per job by GitHub OIDC (Vault and AWS roles bound to the caller's
+# repository at main; the runner group admits only this workflow at main). A delete or replace outside the allowed types is not applied.
+on:
+  workflow_call:
+    inputs:
+      units:
+        description: "Space-separated unit folders this workflow plans and applies, dependencies before the units that read them (e.g. a firewall before what uses it); no other unit is touched"
+        type: string
+        required: true
+      runner_group:
+        description: "Organisation runner group restricted to this workflow at refs/heads/main; a runner outside it never gets the job"
+        type: string
+        required: true
+      runner:
+        description: "Label of the runner scale set in that group; its image holds terraform, terragrunt and the provider mirror, and it reaches the cluster, the cloud API, the state and Vault"
+        type: string
+        required: true
+      vault_url:
+        description: "Vault address; with vault_role and vault_secrets empty the job takes no key from Vault (units that need only the state and the pod's token)"
+        type: string
+        default: ""
+      vault_path:
+        description: "Vault JWT auth mount for GitHub"
+        type: string
+        default: "jwt-github"
+      vault_role:
+        description: "Vault JWT role bound to aud=vault and sub repo:<caller>:ref:refs/heads/main"
+        type: string
+        default: ""
+      vault_secrets:
+        description: "hashicorp/vault-action secrets (<path> <key> | <ENV> ;); an exported SSH_PRIVATE_KEY is written to ~/.ssh/hetzner.chirp; empty: no Vault step"
+        type: string
+        default: ""
+      aws_role_arn:
+        description: "AWS role for the Terraform state, trusted for the caller's repository at refs/heads/main"
+        type: string
+        required: true
+      aws_region:
+        type: string
+        default: "eu-central-1"
+      kube_context:
+        description: "Context name of the in-cluster kubeconfig; the units pin their kubectl provider to it (e.g. admin@hetzner-k3s-dev)"
+        type: string
+        required: true
+      module_repositories:
+        description: "Private repositories the units take modules from, read with the builder app's token"
+        type: string
+        default: "hetzner-modules,aws-modules"
+      delete_allowed_types:
+        description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
+        type: string
+        default: "terraform_data random_id"
+    secrets:
+      GOLANG_BUILDER_APP_ID:
+        required: true
+      GOLANG_BUILDER_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  apply:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
+    runs-on:
+      group: ${{ inputs.runner_group }}
+      labels: ${{ inputs.runner }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: apply-terragrunt-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TG_NON_INTERACTIVE: "true"
+      TG_NO_COLOR: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Only the tip of main (a re-run of an older run applies nothing)
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # the branch ref itself: a tag named main must not stand in for it
+          tip=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
+            | python3 -I -c 'import json, sys; d = json.load(sys.stdin); ok = isinstance(d, dict) and d.get("ref") == "refs/heads/main" and (d.get("object") or {}).get("type") == "commit"; ok or sys.exit("not the branch main"); print(d["object"]["sha"])')
+          [[ $tip =~ ^[0-9a-f]{40}$ ]] || { echo "the tip of main cannot be read"; exit 1; }
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$GITHUB_SHA is not the tip of main ($tip): nothing applied; the next push to main or a dispatch on main applies the tip"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: The listed units
+        if: steps.tip.outputs.current == 'true'
+        id: units
+        env:
+          UNITS: ${{ inputs.units }}
+        run: |
+          set -euo pipefail
+          units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
+          [ -n "$units" ] || { echo "no units listed"; exit 1; }
+          while IFS= read -r u; do
+            [[ $u =~ ^[A-Za-z0-9_./-]+$ && $u != *..* && -f "$u/terragrunt.hcl" ]] || { echo "not a unit of this repository: $u"; exit 1; }
+          done <<<"$units"
+          { echo "list<<UNITS_EOF"; echo "$units"; echo "UNITS_EOF"; } >> "$GITHUB_OUTPUT"
+          printf 'Units at %s:\n%s\n' "$GITHUB_SHA" "$units" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        if: steps.tip.outputs.current == 'true'
+        id: modules-token
+        with:
+          app-id: ${{ secrets.GOLANG_BUILDER_APP_ID }}
+          private-key: ${{ secrets.GOLANG_BUILDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
+
+      - name: State credentials (AWS role by OIDC)
+        if: steps.tip.outputs.current == 'true'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Write keys (Vault by OIDC)
+        if: steps.tip.outputs.current == 'true' && (inputs.vault_secrets != '')
+        uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b # v3
+        with:
+          url: ${{ inputs.vault_url }}
+          method: jwt
+          path: ${{ inputs.vault_path }}
+          role: ${{ inputs.vault_role }}
+          jwtGithubAudience: vault
+          secrets: ${{ inputs.vault_secrets }}
+
+      - name: Key files (in-cluster kubeconfig; the SSH key of the cluster module when given)
+        if: steps.tip.outputs.current == 'true'
+        env:
+          KUBE_CONTEXT: ${{ inputs.kube_context }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+            mkdir -p "$HOME/.ssh"
+            printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/hetzner.chirp"
+            ssh-keygen -y -f "$HOME/.ssh/hetzner.chirp" > "$HOME/.ssh/hetzner.chirp.pub"
+          fi
+          # the admission units reach the cluster as the runner pod's own service account (a narrow role), not an admin kubeconfig
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          printf '%s\n' 'apiVersion: v1' 'kind: Config' \
+            "clusters: [{name: in-cluster, cluster: {server: \"https://kubernetes.default.svc\", certificate-authority: \"$sa/ca.crt\"}}]" \
+            "users: [{name: runner, user: {tokenFile: \"$sa/token\"}}]" \
+            "contexts: [{name: \"$KUBE_CONTEXT\", context: {cluster: in-cluster, user: runner}}]" "current-context: \"$KUBE_CONTEXT\"" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Plan every unit
+        if: steps.tip.outputs.current == 'true'
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          MODULES_TOKEN: ${{ steps.modules-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # the module sources are git over https; the token reads only the module repositories
+          git config --global url."https://x-access-token:${MODULES_TOKEN}@github.com/".insteadOf "https://github.com/"
+          while IFS= read -r u; do
+            (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
+          done <<<"$UNITS"
+
+      - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
+        if: steps.tip.outputs.current == 'true'
+        id: changed
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          ALLOWED: ${{ inputs.delete_allowed_types }}
+        run: |
+          set -euo pipefail
+          # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
+          cat > "$RUNNER_TEMP/gate.py" <<'PY'
+          import json, os, sys
+          allowed = set(os.environ["ALLOWED"].split())
+          summary, hits, changed = [], [], []
+          for u in sys.argv[1:]:
+              p = json.load(open(os.path.join(u, "plan.json")))
+              rows = [rc for rc in p.get("resource_changes") or [] if (rc.get("change") or {}).get("actions") not in (["no-op"], ["read"])]
+              if rows:
+                  changed.append(u)
+              for rc in rows:
+                  a = "+".join(rc["change"]["actions"])
+                  summary.append("%s: %s %s" % (u, a, rc["address"]))
+                  if "delete" in rc["change"]["actions"] and rc.get("type") not in allowed:
+                      hits.append("%s: %s %s" % (u, a, rc["address"]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("Planned changes of %s (addresses only):\n%s\n" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
+              if hits:
+                  f.write("Not applied: delete or replace outside %s needs the owner:\n%s\n" % (" ".join(sorted(allowed)), "\n".join(hits)))
+          if hits:
+              print("::error::not applied: delete or replace outside the allowed types: " + "; ".join(hits[:20]))
+              sys.exit(1)
+          sys.exit(0 if changed else 3)
+          PY
+          rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
+          [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
+
+      - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
+        if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          ALLOWED: ${{ inputs.delete_allowed_types }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r u; do
+            (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
+            rc=0; python3 -I "$RUNNER_TEMP/gate.py" "$u" || rc=$?
+            [ "$rc" = 3 ] && continue
+            [ "$rc" = 0 ] || exit 1
+            # stdout carries the Outputs: block; the summary already names every change
+            (cd "$u" && terragrunt apply -lock-timeout=5m tfplan >/dev/null)
+          done <<<"$UNITS"
+
+      - name: The next plan of every unit is empty
+        if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r u; do
+            (cd "$u" && terragrunt plan -detailed-exitcode -lock-timeout=5m >/dev/null) || { echo "::error::after apply $u still plans changes"; exit 1; }
+          done <<<"$UNITS"
