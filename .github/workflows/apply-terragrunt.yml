@@ -52,14 +52,14 @@ permissions: {}
 
 jobs:
   apply:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
       id-token: write
     concurrency:
-      group: apply-terragrunt-${{ github.repository }}-${{ inputs.units_root }}
+      group: apply-terragrunt-${{ github.repository }}
       cancel-in-progress: false
     env:
       TF_IN_AUTOMATION: "1"
@@ -69,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
 
