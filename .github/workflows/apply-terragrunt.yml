@@ -90,12 +90,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # the branch ref itself: a tag named main must not stand in for it
           tip=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/main" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])')
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ref"] == "refs/heads/main" and d["object"]["type"] == "commit"; print(d["object"]["sha"])')
+          [[ $tip =~ ^[0-9a-f]{40}$ ]] || { echo "the tip of main cannot be read"; exit 1; }
           if [ "$tip" = "$GITHUB_SHA" ]; then
             echo "current=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::$GITHUB_SHA is not the tip of main ($tip): nothing applied, the run of the tip applies main"
+            echo "::notice::$GITHUB_SHA is not the tip of main ($tip): nothing applied; the next push to main or a dispatch on main applies the tip"
             echo "current=false" >> "$GITHUB_OUTPUT"
           fi
 
