@@ -93,7 +93,7 @@ jobs:
           # the branch ref itself: a tag named main must not stand in for it
           tip=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ref"] == "refs/heads/main" and d["object"]["type"] == "commit"; print(d["object"]["sha"])')
+            | python3 -I -c 'import json, sys; d = json.load(sys.stdin); ok = isinstance(d, dict) and d.get("ref") == "refs/heads/main" and (d.get("object") or {}).get("type") == "commit"; ok or sys.exit("not the branch main"); print(d["object"]["sha"])')
           [[ $tip =~ ^[0-9a-f]{40}$ ]] || { echo "the tip of main cannot be read"; exit 1; }
           if [ "$tip" = "$GITHUB_SHA" ]; then
             echo "current=true" >> "$GITHUB_OUTPUT"
@@ -210,7 +210,7 @@ jobs:
               sys.exit(1)
           sys.exit(0 if changed else 3)
           PY
-          rc=0; python3 "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
+          rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
           [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
 
@@ -223,7 +223,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r u; do
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
-            rc=0; python3 "$RUNNER_TEMP/gate.py" "$u" || rc=$?
+            rc=0; python3 -I "$RUNNER_TEMP/gate.py" "$u" || rc=$?
             [ "$rc" = 3 ] && continue
             [ "$rc" = 0 ] || exit 1
             # stdout carries the Outputs: block; the summary already names every change
