@@ -35,6 +35,19 @@ on:
       aws_region:
         type: string
         default: "eu-central-1"
+      kube_context:
+        description: "Context name of the in-cluster kubeconfig; the units pin their kubectl provider to it (e.g. admin@hetzner-k3s-dev)"
+        type: string
+        required: true
+      module_repositories:
+        description: "Private repositories the units take modules from, read with the builder app's token"
+        type: string
+        default: "hetzner-modules,aws-modules"
+    secrets:
+      GOLANG_BUILDER_APP_ID:
+        required: true
+      GOLANG_BUILDER_PRIVATE_KEY:
+        required: true
       delete_allowed_types:
         description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
         type: string
@@ -95,6 +108,8 @@ jobs:
           secrets: ${{ inputs.vault_secrets }}
 
       - name: Key files (in-cluster kubeconfig; the SSH key of the cluster module when given)
+        env:
+          KUBE_CONTEXT: ${{ inputs.kube_context }}
         run: |
           set -euo pipefail
           umask 077
@@ -108,14 +123,26 @@ jobs:
           printf '%s\n' 'apiVersion: v1' 'kind: Config' \
             "clusters: [{name: in-cluster, cluster: {server: \"https://kubernetes.default.svc\", certificate-authority: \"$sa/ca.crt\"}}]" \
             "users: [{name: runner, user: {tokenFile: \"$sa/token\"}}]" \
-            'contexts: [{name: in-cluster, context: {cluster: in-cluster, user: runner}}]' 'current-context: in-cluster' > "$RUNNER_TEMP/kubeconfig"
+            "contexts: [{name: \"$KUBE_CONTEXT\", context: {cluster: in-cluster, user: runner}}]" "current-context: \"$KUBE_CONTEXT\"" > "$RUNNER_TEMP/kubeconfig"
           echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        id: modules-token
+        with:
+          app-id: ${{ secrets.GOLANG_BUILDER_APP_ID }}
+          private-key: ${{ secrets.GOLANG_BUILDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
 
       - name: Plan every unit
         env:
           UNITS: ${{ steps.units.outputs.list }}
+          MODULES_TOKEN: ${{ steps.modules-token.outputs.token }}
         run: |
           set -euo pipefail
+          # the module sources are git over https; the token reads only the module repositories
+          git config --global url."https://x-access-token:${MODULES_TOKEN}@github.com/".insteadOf "https://github.com/"
           while IFS= read -r u; do
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
