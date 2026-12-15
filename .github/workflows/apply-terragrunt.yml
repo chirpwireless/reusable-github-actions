@@ -43,15 +43,15 @@ on:
         description: "Private repositories the units take modules from, read with the builder app's token"
         type: string
         default: "hetzner-modules,aws-modules"
+      delete_allowed_types:
+        description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
+        type: string
+        default: "terraform_data random_id"
     secrets:
       GOLANG_BUILDER_APP_ID:
         required: true
       GOLANG_BUILDER_PRIVATE_KEY:
         required: true
-      delete_allowed_types:
-        description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
-        type: string
-        default: "terraform_data random_id"
 
 permissions: {}
 
