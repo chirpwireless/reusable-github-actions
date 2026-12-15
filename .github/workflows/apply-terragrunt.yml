@@ -13,23 +13,27 @@ on:
         description: "Space-separated folders whose change touches every unit under units_root, e.g. modules/hetzner"
         type: string
         default: "modules"
-      image:
-        description: "Apply image (terraform, terragrunt and the provider mirror), by digest"
+      runner:
+        description: "Runner scale set for this workflow alone; its image holds terraform, terragrunt and the provider mirror, and it reaches the cluster, the cloud API, the state and Vault"
         type: string
         required: true
-      runner_group:
-        description: "Self-hosted runner group for this workflow alone (it reaches the cluster, the cloud API, the state and Vault)"
+      exclude_units:
+        description: "Space-separated units under units_root this workflow never applies"
         type: string
-        required: true
+        default: ""
       vault_url:
         type: string
         required: true
+      vault_path:
+        description: "Vault JWT auth mount for GitHub"
+        type: string
+        default: "jwt-github"
       vault_role:
-        description: "Vault JWT role bound to this repository and refs/heads/main"
+        description: "Vault JWT role bound to aud=vault and sub repo:<this repository>:ref:refs/heads/main"
         type: string
         required: true
       vault_secrets:
-        description: "Vault paths and keys to export, hashicorp/vault-action format (one per line: <path> <key> | <ENV>); must export SSH_PRIVATE_KEY and KUBECONFIG_CONTENT, which the job writes to files"
+        description: "Vault paths and keys to export, hashicorp/vault-action format (one per line: <path> <key> | <ENV>); must export SSH_PRIVATE_KEY, which the job writes to ~/.ssh/hetzner.chirp"
         type: string
         required: true
       aws_role_arn:
@@ -49,9 +53,8 @@ permissions: {}
 jobs:
   apply:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on:
-      group: ${{ inputs.runner_group }}
-    container: ${{ inputs.image }}
+    # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
+    runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
       id-token: write
@@ -74,6 +77,7 @@ jobs:
         env:
           UNITS_ROOT: ${{ inputs.units_root }}
           MODULE_ROOTS: ${{ inputs.module_roots }}
+          EXCLUDE: ${{ inputs.exclude_units }}
         run: |
           set -euo pipefail
           changed=$(git diff --name-only HEAD^1 HEAD)
@@ -95,6 +99,7 @@ jobs:
             done
           fi
           units=$(sed '/^$/d' <<<"$units" | sort -u)
+          for x in $EXCLUDE; do units=$(grep -vx -- "$x" <<<"$units" || true); done
           { echo "list<<EOF"; echo "$units"; echo "EOF"; } >> "$GITHUB_OUTPUT"
           [ -n "$units" ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
           printf 'Units changed by %s:\n%s\n' "$GITHUB_SHA" "${units:-none}" >> "$GITHUB_STEP_SUMMARY"
@@ -112,10 +117,12 @@ jobs:
         with:
           url: ${{ inputs.vault_url }}
           method: jwt
+          path: ${{ inputs.vault_path }}
           role: ${{ inputs.vault_role }}
+          jwtGithubAudience: vault
           secrets: ${{ inputs.vault_secrets }}
 
-      - name: Key files (SSH key of the cluster module, kubeconfig)
+      - name: Key files (SSH key of the cluster module, in-cluster kubeconfig)
         if: steps.units.outputs.any == 'true'
         run: |
           set -euo pipefail
@@ -123,7 +130,12 @@ jobs:
           mkdir -p "$HOME/.ssh"
           printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/hetzner.chirp"
           ssh-keygen -y -f "$HOME/.ssh/hetzner.chirp" > "$HOME/.ssh/hetzner.chirp.pub"
-          printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
+          # the admission units reach the cluster as the runner pod's own service account (a narrow role), not an admin kubeconfig
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          printf '%s\n' 'apiVersion: v1' 'kind: Config' \
+            "clusters: [{name: in-cluster, cluster: {server: \"https://kubernetes.default.svc\", certificate-authority: \"$sa/ca.crt\"}}]" \
+            "users: [{name: runner, user: {tokenFile: \"$sa/token\"}}]" \
+            'contexts: [{name: in-cluster, context: {cluster: in-cluster, user: runner}}]' 'current-context: in-cluster' > "$RUNNER_TEMP/kubeconfig"
           echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
 
       - name: Plan
