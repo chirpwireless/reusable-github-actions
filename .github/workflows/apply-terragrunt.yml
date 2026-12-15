@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       units:
-        description: "Space-separated unit folders this workflow plans and applies, e.g. live/chirp-non-prod/fsn1/dev/edge-admission; no other unit is touched"
+        description: "Space-separated unit folders this workflow plans and applies, dependencies before the units that read them (e.g. a firewall before what uses it); no other unit is touched"
         type: string
         required: true
       runner:
@@ -147,57 +147,63 @@ jobs:
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
 
-      - name: Units to apply; stop on a delete or replace of anything but the allowed types
+      - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
         id: changed
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
+          cat > "$RUNNER_TEMP/gate.py" <<'PY'
           import json, os, sys
           allowed = set(os.environ["ALLOWED"].split())
-          apply, summary, hits = [], [], []
-          for u in os.environ["UNITS"].splitlines():
+          summary, hits, changed = [], [], []
+          for u in sys.argv[1:]:
               p = json.load(open(os.path.join(u, "plan.json")))
               rows = [rc for rc in p.get("resource_changes") or [] if (rc.get("change") or {}).get("actions") not in (["no-op"], ["read"])]
               if rows:
-                  apply.append(u)
+                  changed.append(u)
               for rc in rows:
                   a = "+".join(rc["change"]["actions"])
                   summary.append("%s: %s %s" % (u, a, rc["address"]))
                   if "delete" in rc["change"]["actions"] and rc.get("type") not in allowed:
                       hits.append("%s: %s %s" % (u, a, rc["address"]))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("Planned changes (addresses only):\n" + ("\n".join(summary) or "none") + "\n")
+              f.write("Planned changes of %s (addresses only):\n%s\n" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
               if hits:
-                  f.write("Nothing applied: delete or replace outside %s needs the owner:\n%s\n" % (" ".join(sorted(allowed)), "\n".join(hits)))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("list<<UNITS_EOF\n%s\nUNITS_EOF\n" % "\n".join(apply))
+                  f.write("Not applied: delete or replace outside %s needs the owner:\n%s\n" % (" ".join(sorted(allowed)), "\n".join(hits)))
           if hits:
-              print("::error::nothing applied: delete or replace outside the allowed types: " + "; ".join(hits[:20]))
+              print("::error::not applied: delete or replace outside the allowed types: " + "; ".join(hits[:20]))
               sys.exit(1)
+          sys.exit(0 if changed else 3)
           PY
+          rc=0; python3 "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
+          [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
 
-      - name: Apply the saved plans
-        if: steps.changed.outputs.list != ''
+      - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
+        if: steps.changed.outputs.any == 'true'
         env:
-          UNITS: ${{ steps.changed.outputs.list }}
+          UNITS: ${{ steps.units.outputs.list }}
+          ALLOWED: ${{ inputs.delete_allowed_types }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do
-            [ -n "$u" ] || continue
-            # stdout carries the Outputs: block; the summary above already names every change
+            (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
+            rc=0; python3 "$RUNNER_TEMP/gate.py" "$u" || rc=$?
+            [ "$rc" = 3 ] && continue
+            [ "$rc" = 0 ] || exit 1
+            # stdout carries the Outputs: block; the summary already names every change
             (cd "$u" && terragrunt apply -lock-timeout=5m tfplan >/dev/null)
           done <<<"$UNITS"
 
-      - name: The next plan is empty
-        if: steps.changed.outputs.list != ''
+      - name: The next plan of every unit is empty
+        if: steps.changed.outputs.any == 'true'
         env:
-          UNITS: ${{ steps.changed.outputs.list }}
+          UNITS: ${{ steps.units.outputs.list }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do
-            [ -n "$u" ] || continue
             (cd "$u" && terragrunt plan -detailed-exitcode -lock-timeout=5m >/dev/null) || { echo "::error::after apply $u still plans changes"; exit 1; }
           done <<<"$UNITS"
