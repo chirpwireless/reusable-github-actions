@@ -18,7 +18,7 @@ on:
         type: string
         required: true
       runner_group:
-        description: "Self-hosted runner group that reaches the cluster"
+        description: "Self-hosted runner group for this workflow alone (it reaches the cluster, the cloud API, the state and Vault)"
         type: string
         required: true
       vault_url:
@@ -29,7 +29,7 @@ on:
         type: string
         required: true
       vault_secrets:
-        description: "Vault paths and keys to export, hashicorp/vault-action format (one per line: <path> <key> | <ENV>)"
+        description: "Vault paths and keys to export, hashicorp/vault-action format (one per line: <path> <key> | <ENV>); must export SSH_PRIVATE_KEY and KUBECONFIG_CONTENT, which the job writes to files"
         type: string
         required: true
       aws_role_arn:
@@ -114,6 +114,17 @@ jobs:
           method: jwt
           role: ${{ inputs.vault_role }}
           secrets: ${{ inputs.vault_secrets }}
+
+      - name: Key files (SSH key of the cluster module, kubeconfig)
+        if: steps.units.outputs.any == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/hetzner.chirp"
+          ssh-keygen -y -f "$HOME/.ssh/hetzner.chirp" > "$HOME/.ssh/hetzner.chirp.pub"
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
 
       - name: Plan
         if: steps.units.outputs.any == 'true'
