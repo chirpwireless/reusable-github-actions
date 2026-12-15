@@ -9,8 +9,12 @@ on:
         description: "Space-separated unit folders this workflow plans and applies, dependencies before the units that read them (e.g. a firewall before what uses it); no other unit is touched"
         type: string
         required: true
+      runner_group:
+        description: "Organisation runner group restricted to this workflow at refs/heads/main; a runner outside it never gets the job"
+        type: string
+        required: true
       runner:
-        description: "Runner scale set for this workflow alone; its image holds terraform, terragrunt and the provider mirror, and it reaches the cluster, the cloud API, the state and Vault"
+        description: "Label of the runner scale set in that group; its image holds terraform, terragrunt and the provider mirror, and it reaches the cluster, the cloud API, the state and Vault"
         type: string
         required: true
       vault_url:
@@ -60,7 +64,9 @@ jobs:
   apply:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
-    runs-on: ${{ inputs.runner }}
+    runs-on:
+      group: ${{ inputs.runner_group }}
+      labels: ${{ inputs.runner }}
     permissions:
       contents: read
       id-token: write
@@ -78,7 +84,23 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Only the tip of main (a re-run of an older run applies nothing)
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/main" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])')
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$GITHUB_SHA is not the tip of main ($tip): nothing applied, the run of the tip applies main"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: The listed units
+        if: steps.tip.outputs.current == 'true'
         id: units
         env:
           UNITS: ${{ inputs.units }}
@@ -92,14 +114,25 @@ jobs:
           { echo "list<<UNITS_EOF"; echo "$units"; echo "UNITS_EOF"; } >> "$GITHUB_OUTPUT"
           printf 'Units at %s:\n%s\n' "$GITHUB_SHA" "$units" >> "$GITHUB_STEP_SUMMARY"
 
+      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        if: steps.tip.outputs.current == 'true'
+        id: modules-token
+        with:
+          app-id: ${{ secrets.GOLANG_BUILDER_APP_ID }}
+          private-key: ${{ secrets.GOLANG_BUILDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
+
       - name: State credentials (AWS role by OIDC)
+        if: steps.tip.outputs.current == 'true'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Write keys (Vault by OIDC)
-        if: inputs.vault_secrets != ''
+        if: steps.tip.outputs.current == 'true' && (inputs.vault_secrets != '')
         uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b # v3
         with:
           url: ${{ inputs.vault_url }}
@@ -110,6 +143,7 @@ jobs:
           secrets: ${{ inputs.vault_secrets }}
 
       - name: Key files (in-cluster kubeconfig; the SSH key of the cluster module when given)
+        if: steps.tip.outputs.current == 'true'
         env:
           KUBE_CONTEXT: ${{ inputs.kube_context }}
         run: |
@@ -128,16 +162,8 @@ jobs:
             "contexts: [{name: \"$KUBE_CONTEXT\", context: {cluster: in-cluster, user: runner}}]" "current-context: \"$KUBE_CONTEXT\"" > "$RUNNER_TEMP/kubeconfig"
           echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
 
-      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
-        id: modules-token
-        with:
-          app-id: ${{ secrets.GOLANG_BUILDER_APP_ID }}
-          private-key: ${{ secrets.GOLANG_BUILDER_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.module_repositories }}
-          permission-contents: read
-
       - name: Plan every unit
+        if: steps.tip.outputs.current == 'true'
         env:
           UNITS: ${{ steps.units.outputs.list }}
           MODULES_TOKEN: ${{ steps.modules-token.outputs.token }}
@@ -150,6 +176,7 @@ jobs:
           done <<<"$UNITS"
 
       - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
+        if: steps.tip.outputs.current == 'true'
         id: changed
         env:
           UNITS: ${{ steps.units.outputs.list }}
@@ -185,7 +212,7 @@ jobs:
           [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
 
       - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
-        if: steps.changed.outputs.any == 'true'
+        if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
@@ -201,7 +228,7 @@ jobs:
           done <<<"$UNITS"
 
       - name: The next plan of every unit is empty
-        if: steps.changed.outputs.any == 'true'
+        if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
         env:
           UNITS: ${{ steps.units.outputs.list }}
         run: |
