@@ -1,0 +1,8 @@
+name: "Terragrunt gate"
+description: "Puts gate.py at $RUNNER_TEMP/gate.py: the one check of apply-terragrunt and plan-terragrunt over plan.json of unit folders (rc 0 changes, 3 none, 1 a delete or replace outside ALLOWED)"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: install -m 0444 "$GITHUB_ACTION_PATH/gate.py" "$RUNNER_TEMP/gate.py"
