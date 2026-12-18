@@ -23,5 +23,6 @@ jobs:
           bash tests/deploy-helmfile.test.sh
           bash tests/image-pins.test.sh
           bash tests/prod-deploy-gate.test.sh
+          bash tests/terragrunt-gate.test.sh
       - name: version-fetch
         run: node --test tests/*.test.js
