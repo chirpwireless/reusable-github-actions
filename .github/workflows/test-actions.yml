@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # the gate test compares the pinned commit with the current gate
+          fetch-depth: 0
       - name: Shell scripts of the actions and workflows
         run: |
           bash tests/content-image.test.sh
