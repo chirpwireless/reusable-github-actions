@@ -43,5 +43,15 @@ gate 1 "the stop names the address" fwdelete && grep -qF 'fwdelete: delete hclou
 grep -qF 'Not applied: delete or replace outside random_id terraform_data needs the owner' "$T/summary" && ok "summary says who decides" || bad "summary says who decides"
 gate 0 "addresses in the log" update && grep -qF 'update: update kubectl_manifest.r0' "$T/log" && ok "log lists the change" || bad "log lists the change"
 
+# both workflows take the gate by a full SHA (a tag named main would win over @main), and the pinned gate is the current one
+for w in apply-terragrunt plan-terragrunt; do
+  pins=$(grep -oE 'actions/terragrunt-gate@[^ ]+' ".github/workflows/$w.yml")
+  if [ -n "$pins" ] && ! grep -qvE '@[0-9a-f]{40}$' <<<"$pins"; then ok "$w pins the gate by SHA"; else bad "$w pins the gate by SHA: $pins"; fi
+  for sha in $(sed 's/.*@//' <<<"$pins" | sort -u); do
+    if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then echo "skip $w: $sha not in this clone (shallow)"; continue; fi
+    git diff --quiet "$sha" -- .github/actions/terragrunt-gate && ok "$w pin carries the current gate" || bad "$w pin carries an older gate: bump the SHA"
+  done
+done
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
