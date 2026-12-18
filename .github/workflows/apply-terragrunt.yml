@@ -202,6 +202,7 @@ jobs:
                   if "delete" in rc["change"]["actions"] and rc.get("type") not in allowed:
                       hits.append("%s: %s %s" % (u, a, rc["address"]))
           # the same lines go to the job log: the security on-call reads the log, the step summary is not in the API
+          # so for_each/count keys of the units must come from committed values, never from secrets or nonsensitive()
           print("Planned changes of %s (addresses only):\n%s" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("Planned changes of %s (addresses only):\n%s\n" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
