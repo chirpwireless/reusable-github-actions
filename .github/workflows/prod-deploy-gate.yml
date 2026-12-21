@@ -1,8 +1,8 @@
 name: Prod deploy gate
 
 # The one place that says which environments are prod and who may start a prod deploy.
-# Deploy workflows pick the runner by the `prod` output and re-check `deployers` on their prod job, so a re-run
-# of that job alone is checked against whoever re-ran it.
+# Deploy workflows pick the runner by the `prod` output and re-check `deployers` and the merge rules on their prod job,
+# so a re-run of that job alone is checked against whoever re-ran it.
 on:
   workflow_call:
     inputs:
@@ -33,7 +33,7 @@ jobs:
       prod: ${{ steps.check.outputs.prod }}
       deployers: ${{ steps.check.outputs.deployers }}
     steps:
-      - name: Prod deploys start only by hand, by a release person, from main, with a full SHA on main
+      - name: Prod deploys start by hand or by a merge into main, by a release person, with a full SHA on main
         id: check
         shell: bash
         env:
@@ -42,8 +42,10 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
           ACTOR: ${{ github.triggering_actor }}
+          PUSHER: ${{ github.actor }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -60,7 +62,11 @@ jobs:
             exit 0
           fi
           [[ "$ENVIRONMENT" =~ ^[a-z0-9-]+$ ]] || fail "prod environment name must be lower-case letters, digits and dashes"
-          [ "$EVENT" = workflow_dispatch ] || fail "prod deploys start only by hand (workflow_dispatch); this run came from $EVENT"
+          # A push is the Build of a merge into main: its actor is the person who merged.
+          case "$EVENT" in
+            workflow_dispatch|push) ;;
+            *) fail "prod deploys start only by hand (workflow_dispatch) or by a merge into main (push); this run came from $EVENT" ;;
+          esac
           want_id=""
           for d in $DEPLOYERS; do if [ "$(lower "${d%%:*}")" = "$(lower "$ACTOR")" ]; then want_id=${d#*:}; fi; done
           [ -n "$want_id" ] || fail "$ACTOR may not start a prod deploy"
@@ -72,6 +78,13 @@ jobs:
           [ "$REF" = "refs/heads/$base" ] || fail "prod deploys run only from $base; this run is from $REF"
           [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || fail "version must be a full 40-character commit SHA"
           status=$(gh api "repos/$REPO/compare/$base...$VERSION" -q .status) || fail "commit $VERSION not found in $REPO"
+          if [ "$EVENT" = push ]; then
+            # On a re-run github.actor stays the merger: a deployer's re-run must not ship someone else's merge.
+            [ "$(lower "$PUSHER")" = "$(lower "$ACTOR")" ] || fail "a merge by ${PUSHER:-nobody} deploys only when the same person starts the run, not $ACTOR"
+            [ "$VERSION" = "$SHA" ] || fail "a merge deploys only the commit it built ($SHA), not $VERSION"
+            # A later merge deploys itself; an older commit here would roll prod back.
+            [ "$status" = identical ] || fail "commit $VERSION is not the tip of $base (compared with $base: $status)"
+          fi
           case "$status" in
             identical|behind) ;;
             *) fail "commit $VERSION is not on $base (compared with $base: $status)" ;;
