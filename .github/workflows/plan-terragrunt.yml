@@ -1,0 +1,178 @@
+name: Plan Terragrunt on a pull request
+# Shows in the pull request what merging it would change in the listed units, on self-hosted runners with read-only keys only: the job runs
+# the branch's code, so it never gets a key apply-terragrunt gets, and its output is a preview (the apply job re-plans and gates on main).
+# Terraform hides values marked sensitive; a unit whose plan would show a secret in clear does not belong in this list.
+on:
+  workflow_call:
+    inputs:
+      units:
+        description: "Space-separated unit folders this workflow plans, the same order as the apply workflow lists them; none needs a key from Vault"
+        type: string
+        required: true
+      runner_group:
+        description: "Organisation runner group restricted to this workflow at refs/heads/main; its runners have read-only keys only"
+        type: string
+        required: true
+      runner:
+        description: "Label of the runner scale set in that group; its image holds terraform, terragrunt and the provider mirror"
+        type: string
+        required: true
+      aws_role_arn:
+        description: "AWS role that reads the units' state (s3:GetObject and ListBucket on their keys only), trusted for the caller's pull requests"
+        type: string
+        required: true
+      aws_region:
+        type: string
+        default: "eu-central-1"
+      kube_context:
+        description: "Context name of the in-cluster kubeconfig; the units pin their kubectl provider to it (e.g. admin@hetzner-k3s-dev)"
+        type: string
+        required: true
+      module_repositories:
+        description: "Private repositories the units take modules from, read with the builder app's token"
+        type: string
+        default: "hetzner-modules,aws-modules"
+      delete_allowed_types:
+        description: "The same list the apply workflow gets: a delete or replace of any other type marks the plan red, since the apply would stop on it"
+        type: string
+        default: "terraform_data random_id"
+    secrets:
+      GOLANG_BUILDER_APP_ID:
+        required: true
+      GOLANG_BUILDER_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
+    runs-on:
+      group: ${{ inputs.runner_group }}
+      labels: ${{ inputs.runner }}
+    # the group has one runner: a branch must not hold it for the six-hour default
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    concurrency:
+      group: plan-terragrunt-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TG_NON_INTERACTIVE: "true"
+      TG_NO_COLOR: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: The listed units
+        id: units
+        env:
+          UNITS: ${{ inputs.units }}
+        run: |
+          set -euo pipefail
+          units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
+          [ -n "$units" ] || { echo "no units listed"; exit 1; }
+          while IFS= read -r u; do
+            [[ $u =~ ^[A-Za-z0-9_./-]+$ && $u != *..* && -f "$u/terragrunt.hcl" ]] || { echo "not a unit of this repository: $u"; exit 1; }
+          done <<<"$units"
+          { echo "list<<UNITS_EOF"; echo "$units"; echo "UNITS_EOF"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        id: modules-token
+        with:
+          app-id: ${{ secrets.GOLANG_BUILDER_APP_ID }}
+          private-key: ${{ secrets.GOLANG_BUILDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
+
+      - name: State read credentials (AWS role by OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: In-cluster kubeconfig (the runner pod's read-only service account)
+        env:
+          KUBE_CONTEXT: ${{ inputs.kube_context }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          printf '%s\n' 'apiVersion: v1' 'kind: Config' \
+            "clusters: [{name: in-cluster, cluster: {server: \"https://kubernetes.default.svc\", certificate-authority: \"$sa/ca.crt\"}}]" \
+            "users: [{name: runner, user: {tokenFile: \"$sa/token\"}}]" \
+            "contexts: [{name: \"$KUBE_CONTEXT\", context: {cluster: in-cluster, user: runner}}]" "current-context: \"$KUBE_CONTEXT\"" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Plan every unit (no lock, nothing written)
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          MODULES_TOKEN: ${{ steps.modules-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config --global url."https://x-access-token:${MODULES_TOKEN}@github.com/".insteadOf "https://github.com/"
+          while IFS= read -r u; do
+            (cd "$u" && terragrunt plan -lock=false -out=tfplan >/dev/null && terragrunt show -json tfplan > plan.json && terragrunt show -no-color tfplan > plan.txt)
+          done <<<"$UNITS"
+
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@cddb1b3936b389f1789c71fb51a3ff5bbf5cda1a # pinned: a tag named main would win over the branch
+
+      - name: Gate, as the apply job would after the merge
+        id: gate
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          ALLOWED: ${{ inputs.delete_allowed_types }}
+        run: |
+          set -euo pipefail
+          rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Plan in the pull request (one comment, updated on every push)
+        env:
+          UNITS: ${{ steps.units.outputs.list }}
+          RC: ${{ steps.gate.outputs.rc }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MARKER: "<!-- plan-terragrunt:${{ github.workflow }} -->"
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/comment.json" $UNITS <<'PY'
+          import json, os, sys
+          out, units = sys.argv[1], sys.argv[2:]
+          rc = os.environ["RC"]
+          head = {"0": "changes", "3": "no changes", "1": "STOPS after the merge: a delete or replace needs the owner"}.get(rc, "plan failed")
+          parts = [os.environ["MARKER"], "**Terragrunt plan** of `%s`: %s" % (os.environ["HEAD_SHA"][:12], head)]
+          budget = 60000
+          for u in units:
+              p = json.load(open(os.path.join(u, "plan.json")))
+              if all((c.get("change") or {}).get("actions") in (["no-op"], ["read"]) for c in p.get("resource_changes") or []):
+                  parts.append("- `%s`: no changes" % u)
+                  continue
+              text = open(os.path.join(u, "plan.txt")).read()
+              text = text[len(text) - budget:] if len(text) > budget else text
+              budget = max(0, budget - len(text))
+              parts.append("<details open><summary><code>%s</code></summary>\n\n```\n%s\n```\n</details>" % (u, text.replace("```", "'''")))
+          json.dump({"body": "\n\n".join(parts)}, open(out, "w"))
+          PY
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          hdr=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+          id=$(curl -fsS "${hdr[@]}" "$api/issues/$PR/comments?per_page=100" \
+            | python3 -I -c 'import json, os, sys; m = os.environ["MARKER"]; c = [x["id"] for x in json.load(sys.stdin) if x.get("user", {}).get("login") == "github-actions[bot]" and x.get("body", "").startswith(m)]; print(c[0] if c else "")')
+          if [ -n "$id" ]; then
+            curl -fsS -X PATCH "${hdr[@]}" "$api/issues/comments/$id" --data-binary @"$RUNNER_TEMP/comment.json" >/dev/null
+          else
+            curl -fsS -X POST "${hdr[@]}" "$api/issues/$PR/comments" --data-binary @"$RUNNER_TEMP/comment.json" >/dev/null
+          fi
+
+      - name: Red when the apply would stop
+        if: steps.gate.outputs.rc != '0' && steps.gate.outputs.rc != '3'
+        run: |
+          echo "::error::after the merge the apply job stops on this plan: a delete or replace outside the allowed types needs the owner"
+          exit 1

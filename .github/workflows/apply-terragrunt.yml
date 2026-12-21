@@ -178,6 +178,9 @@ jobs:
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
 
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@cddb1b3936b389f1789c71fb51a3ff5bbf5cda1a # pinned: a tag named main would win over the branch
+        if: steps.tip.outputs.current == 'true'
+
       - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
         if: steps.tip.outputs.current == 'true'
         id: changed
@@ -187,32 +190,6 @@ jobs:
         run: |
           set -euo pipefail
           # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
-          cat > "$RUNNER_TEMP/gate.py" <<'PY'
-          import json, os, sys
-          allowed = set(os.environ["ALLOWED"].split())
-          summary, hits, changed = [], [], []
-          for u in sys.argv[1:]:
-              p = json.load(open(os.path.join(u, "plan.json")))
-              rows = [rc for rc in p.get("resource_changes") or [] if (rc.get("change") or {}).get("actions") not in (["no-op"], ["read"])]
-              if rows:
-                  changed.append(u)
-              for rc in rows:
-                  a = "+".join(rc["change"]["actions"])
-                  summary.append("%s: %s %s" % (u, a, rc["address"]))
-                  if "delete" in rc["change"]["actions"] and rc.get("type") not in allowed:
-                      hits.append("%s: %s %s" % (u, a, rc["address"]))
-          # the same lines go to the job log: the security on-call reads the log, the step summary is not in the API
-          # so for_each/count keys of the units must come from committed values, never from secrets or nonsensitive()
-          print("Planned changes of %s (addresses only):\n%s" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("Planned changes of %s (addresses only):\n%s\n" % (" ".join(sys.argv[1:]), "\n".join(summary) or "none"))
-              if hits:
-                  f.write("Not applied: delete or replace outside %s needs the owner:\n%s\n" % (" ".join(sorted(allowed)), "\n".join(hits)))
-          if hits:
-              print("::error::not applied: delete or replace outside the allowed types: " + "; ".join(hits[:20]))
-              sys.exit(1)
-          sys.exit(0 if changed else 3)
-          PY
           rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
           [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"

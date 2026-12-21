@@ -17,11 +17,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # the gate test compares the pinned commit with the current gate
+          fetch-depth: 0
       - name: Shell scripts of the actions and workflows
         run: |
           bash tests/content-image.test.sh
           bash tests/deploy-helmfile.test.sh
           bash tests/image-pins.test.sh
           bash tests/prod-deploy-gate.test.sh
+          bash tests/terragrunt-gate.test.sh
       - name: version-fetch
         run: node --test tests/*.test.js
