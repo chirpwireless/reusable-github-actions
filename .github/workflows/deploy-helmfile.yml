@@ -73,20 +73,21 @@ jobs:
   starter:
     # A re-run of the deploy job alone skips the gate; this job turns a refused starter into a red run.
     needs: gate
-    if: ${{ needs.gate.outputs.prod == 'true' && !contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) }}
+    if: ${{ needs.gate.outputs.prod == 'true' && (!contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) || (github.event_name == 'push' && github.actor != github.triggering_actor)) }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - env:
           ACTOR: ${{ github.triggering_actor }}
+          PUSHER: ${{ github.actor }}
         run: |
-          echo "::error::$ACTOR may not start a prod deploy"
+          echo "::error::$ACTOR may not start this prod deploy (a merge deploys only by the run of the person who merged, here $PUSHER)"
           exit 1
 
   deploy:
     name: "Deploy to ${{inputs.environment}}"
     needs: [fetch_version, gate]
-    if: ${{ needs.gate.outputs.prod != 'true' || contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) }}
+    if: ${{ needs.gate.outputs.prod != 'true' || (contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) && (github.event_name != 'push' || github.actor == github.triggering_actor)) }}
     runs-on:
       group: ${{ needs.gate.outputs.prod == 'true' && 'hetzner-k3s-prod' || (inputs.environment == 'staging' || inputs.environment == 'kiloiot-staging' || inputs.environment == 'fleet-staging') && 'hetzner-k3s-staging' || 'hetzner-k3s-dev' }}
     environment:
@@ -107,11 +108,17 @@ jobs:
         shell: sh
         env:
           VERSION: ${{ needs.fetch_version.outputs.version }}
+          EVENT: ${{ github.event_name }}
         run: |
           base=main
           git rev-parse -q --verify refs/remotes/origin/main >/dev/null || base=master
           if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$base"; then
             echo "::error::$(git rev-parse --short HEAD) is not on $base: production deploys only commits from $base"
+            exit 1
+          fi
+          # A re-run of this job alone skips the gate: a merge must still be the tip, or prod would roll back.
+          if [ "$EVENT" = push ] && [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/remotes/origin/$base")" ]; then
+            echo "::error::$(git rev-parse --short HEAD) is no longer the tip of $base: a merge deploys only while it is the tip"
             exit 1
           fi
           if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{7}$' || ! git merge-base --is-ancestor "${VERSION##*-}" "refs/remotes/origin/$base"; then

@@ -17,6 +17,29 @@ step $'VERSION_BRIDGE=c-0123456789abcdef\nVERSION_X=2026.1.1-abc1234' && [ "$(wc
 for v in $'VERSION_A=x\nBASH_ENV=/tmp/x' $'VERSION_A=x\r' 'VERSION_A=$(id)' 'PATH=/tmp' 'VERSION_A=a b' 'VERSION_A<<EOF'; do
   step "$v" && bad "exported: $(printf '%q' "$v")" || { [ ! -s "$T/env" ] && ok "refused: $(printf '%q' "$v")" || bad "partly exported: $v"; }
 done
+# --- a re-run of the deploy job alone skips the gate: the job itself holds the push rules
+WF=${WF:-.github/workflows/deploy-helmfile.yml}
+python3 - "$WF" > "$T/ifs" <<'PY'
+import sys, yaml
+jobs = yaml.safe_load(open(sys.argv[1]))["jobs"]
+print(jobs["deploy"]["if"]); print(jobs["starter"]["if"])
+PY
+{ read -r dif; read -r sif; } < "$T/ifs"
+case "$dif" in *"github.event_name != 'push' || github.actor == github.triggering_actor"*) ok "deploy job: a merge runs only for the merger's own run" ;; *) bad "deploy job if: $dif" ;; esac
+case "$sif" in *"github.event_name == 'push' && github.actor != github.triggering_actor"*) ok "starter: someone else's run of a merge is red" ;; *) bad "starter if: $sif" ;; esac
+python3 - "$WF" > "$T/prodstep.sh" <<'PY'
+import sys, yaml
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["deploy"]["steps"]
+print(next(s["run"] for s in steps if s.get("name") == "Production deploys only commits and images from the main branch"), end="")
+PY
+G=$T/git; git init -q "$G" && git -C "$G" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one \
+  && git -C "$G" -c user.name=t -c user.email=t@t commit -q --allow-empty -m two
+old=$(git -C "$G" rev-parse HEAD~1); tip=$(git -C "$G" rev-parse HEAD)
+git -C "$G" update-ref refs/remotes/origin/main "$tip"
+pstep() { local at=$1; shift; git -C "$G" checkout -q --detach "$at"; (cd "$G" && env "$@" sh "$T/prodstep.sh") > "$T/plog" 2>&1; }
+pstep "$tip" EVENT=push VERSION="1.2.3-${tip:0:7}" && ok "a merge at the tip of main deploys" || { bad "merge at tip"; cat "$T/plog"; }
+pstep "$old" EVENT=push VERSION="1.2.3-${old:0:7}" && { bad "a re-run of an older merge deployed"; cat "$T/plog"; } || ok "refused: a re-run of a merge main has moved past"
+pstep "$old" EVENT=workflow_dispatch VERSION="1.2.3-${old:0:7}" && ok "a manual deploy of an older commit (rollback) still deploys" || { bad "rollback"; cat "$T/plog"; }
 # --- the deploy gate (render_policy_cmd): source before any helmfile call, then the render of the apply, then apply
 python3 -c '
 import yaml

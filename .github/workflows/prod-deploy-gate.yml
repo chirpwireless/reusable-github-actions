@@ -1,8 +1,8 @@
 name: Prod deploy gate
 
 # The one place that says which environments are prod and who may start a prod deploy.
-# Deploy workflows pick the runner by the `prod` output and re-check `deployers` on their prod job, so a re-run
-# of that job alone is checked against whoever re-ran it.
+# Deploy workflows pick the runner by the `prod` output and re-check `deployers` and the merge rules on their prod job,
+# so a re-run of that job alone is checked against whoever re-ran it.
 on:
   workflow_call:
     inputs:
