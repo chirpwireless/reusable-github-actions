@@ -71,7 +71,7 @@ jobs:
           { printf 'Deploying the version %s\n' "$VERSION"; [ -z "$EXTRA_ENV" ] || printf '%s\n' "$EXTRA_ENV"; } > "$GITHUB_STEP_SUMMARY"
 
   starter:
-    # A re-run of the deploy job alone skips the gate; this job turns a refused starter into a red run.
+    # Turns a refused starter into a red run; a re-run of the deploy job alone is refused by its own condition instead.
     needs: gate
     if: ${{ needs.gate.outputs.prod == 'true' && (!contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) || (github.event_name == 'push' && github.actor != github.triggering_actor)) }}
     runs-on: ubuntu-latest
