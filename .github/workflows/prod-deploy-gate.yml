@@ -42,6 +42,7 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
           ACTOR: ${{ github.triggering_actor }}
+          PUSHER: ${{ github.actor }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
@@ -78,6 +79,8 @@ jobs:
           [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || fail "version must be a full 40-character commit SHA"
           status=$(gh api "repos/$REPO/compare/$base...$VERSION" -q .status) || fail "commit $VERSION not found in $REPO"
           if [ "$EVENT" = push ]; then
+            # On a re-run github.actor stays the merger: a deployer's re-run must not ship someone else's merge.
+            [ "$(lower "$PUSHER")" = "$(lower "$ACTOR")" ] || fail "a merge by ${PUSHER:-nobody} deploys only when the same person starts the run, not $ACTOR"
             [ "$VERSION" = "$SHA" ] || fail "a merge deploys only the commit it built ($SHA), not $VERSION"
             # A later merge deploys itself; an older commit here would roll prod back.
             [ "$status" = identical ] || fail "commit $VERSION is not the tip of $base (compared with $base: $status)"

@@ -20,10 +20,6 @@ on:
         description: "Passed to deploy-helmfile.yml"
         type: string
         default: ""
-      pin_images:
-        description: "Passed to deploy-helmfile.yml; the caller grants actions: read"
-        type: boolean
-        default: false
       render_policy_cmd:
         description: "Passed to deploy-helmfile.yml"
         type: string
@@ -62,22 +58,15 @@ jobs:
       matrix:
         environment: ${{ fromJSON(needs.environments.outputs.list) }}
       fail-fast: false
-    # A newer merge waits here; GitHub drops an older pending one, and the newer commit contains it.
-    concurrency:
-      group: deploy-prod-${{ github.repository }}-${{ matrix.environment }}
-      cancel-in-progress: false
     uses: chirpwireless/reusable-github-actions/.github/workflows/deploy-helmfile.yml@main
     permissions:
       contents: read
       packages: read
       checks: read
-      actions: read
-      deployments: write
     with:
       environment: ${{ matrix.environment }}
       version: ${{ github.sha }}
       deploy_dir: ${{ inputs.deploy_dir }}
       namespace: ${{ inputs.namespace }}
       extra_versions: ${{ inputs.extra_versions }}
-      pin_images: ${{ inputs.pin_images }}
       render_policy_cmd: ${{ inputs.render_policy_cmd }}

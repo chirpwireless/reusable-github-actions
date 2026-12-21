@@ -91,6 +91,10 @@ jobs:
       group: ${{ needs.gate.outputs.prod == 'true' && 'hetzner-k3s-prod' || (inputs.environment == 'staging' || inputs.environment == 'kiloiot-staging' || inputs.environment == 'fleet-staging') && 'hetzner-k3s-staging' || 'hetzner-k3s-dev' }}
     environment:
       name: ${{ inputs.environment }}
+    # Automatic and manual prod deploys of one service queue together; other deploys keep their own group.
+    concurrency:
+      group: ${{ needs.gate.outputs.prod == 'true' && format('deploy-prod-{0}-{1}', github.repository, inputs.environment) || format('deploy-{0}-{1}', github.run_id, inputs.environment) }}
+      cancel-in-progress: false
     env:
       IS_PROD: ${{ needs.gate.outputs.prod == 'true' }}
     steps:

@@ -34,7 +34,7 @@ export TIP OLD UNMERGED SIDE STUB_DIR=$T
 gate() { local want=$1 name=$2; shift 2; : > "$T/out"
   env -i PATH="$T/bin:/usr/bin:/bin" STUB_DIR="$T" TIP="$TIP" OLD="$OLD" UNMERGED="$UNMERGED" SIDE="$SIDE" \
     DEPLOYERS="$DEPLOYERS" IS_PROD=true ENVIRONMENT=prod VERSION="$TIP" ACTOR=wirelesstim EVENT=workflow_dispatch \
-    REF=refs/heads/main SHA="$TIP" REPO=o/r GH_TOKEN=x STUB_BRANCHES="main develop" GITHUB_OUTPUT="$T/out" "$@" \
+    REF=refs/heads/main SHA="$TIP" PUSHER=wirelesstim REPO=o/r GH_TOKEN=x STUB_BRANCHES="main develop" GITHUB_OUTPUT="$T/out" "$@" \
     bash "$T/step.sh" > "$T/log" 2>&1
   local rc=$?
   if [ "$want" = pass ] && [ $rc -eq 0 ]; then ok "passes: $name"
@@ -57,7 +57,11 @@ gate fail "an unknown commit" VERSION=$(printf 'e%.0s' $(seq 40))
 gate fail "short SHA" VERSION=aaaaaaa
 gate fail "branch name as version" VERSION=main
 # A merge into main deploys its own commit: the run is the Build of that push, the merger is the actor.
-gate pass "a merge into main by a deployer deploys the tip" EVENT=push ACTOR=Bearil
+gate pass "a merge into main by a deployer deploys the tip" EVENT=push ACTOR=Bearil PUSHER=Bearil
+gate pass "the merger re-runs the deploy of the merge" EVENT=push ACTOR=bearil PUSHER=Bearil
+gate fail "a deployer re-runs the Build of someone else's merge" EVENT=push ACTOR=Bearil PUSHER=outsider
+gate fail "a deployer re-runs the Build of another deployer's merge" EVENT=push ACTOR=Bearil PUSHER=wirelesstim
+gate fail "a push with no pusher" EVENT=push ACTOR=Bearil PUSHER=
 gate fail "a push deploys only the commit it built" EVENT=push VERSION="$TIP" SHA="$OLD"
 gate fail "a push of a commit main has moved past" EVENT=push VERSION="$OLD" SHA="$OLD"
 gate fail "a push by someone not on the list" EVENT=push ACTOR=outsider
