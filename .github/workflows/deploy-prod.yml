@@ -1,0 +1,83 @@
+name: Deploy a merge into main to prod
+
+# The merge-batch tool reads prod_environments from the caller's Build on main: keep it a literal there.
+on:
+  workflow_call:
+    inputs:
+      prod_environments:
+        required: true
+        description: "Prod environments of the service, separated by spaces: prod, kiloiot-prod, fleet-prod"
+        type: string
+      deploy_dir:
+        description: "Path to the helm charts"
+        type: string
+        default: "deploy"
+      namespace:
+        description: "k8s namespace; empty: the environment name"
+        type: string
+        default: ""
+      extra_versions:
+        description: "Passed to deploy-helmfile.yml"
+        type: string
+        default: ""
+      pin_images:
+        description: "Passed to deploy-helmfile.yml; the caller grants actions: read"
+        type: boolean
+        default: false
+      render_policy_cmd:
+        description: "Passed to deploy-helmfile.yml"
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  environments:
+    name: "Prod environments of the merge"
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.parse.outputs.list }}
+    steps:
+      - id: parse
+        shell: bash
+        env:
+          ENVIRONMENTS: ${{ inputs.prod_environments }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] || { echo "::error::deploy-prod.yml runs only on a push to main, not $EVENT of $REF"; exit 1; }
+          list=""; seen=" "
+          for e in $ENVIRONMENTS; do
+            case "$e" in prod|kiloiot-prod|fleet-prod) ;; *) echo "::error::$e is not a prod environment"; exit 1 ;; esac
+            case "$seen" in *" $e "*) echo "::error::$e is listed twice"; exit 1 ;; esac
+            seen="$seen$e "; list="$list\"$e\","
+          done
+          [ -n "$list" ] || { echo "::error::prod_environments is empty"; exit 1; }
+          echo "list=[${list%,}]" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: environments
+    strategy:
+      matrix:
+        environment: ${{ fromJSON(needs.environments.outputs.list) }}
+      fail-fast: false
+    # A newer merge waits here; GitHub drops an older pending one, and the newer commit contains it.
+    concurrency:
+      group: deploy-prod-${{ github.repository }}-${{ matrix.environment }}
+      cancel-in-progress: false
+    uses: chirpwireless/reusable-github-actions/.github/workflows/deploy-helmfile.yml@main
+    permissions:
+      contents: read
+      packages: read
+      checks: read
+      actions: read
+      deployments: write
+    with:
+      environment: ${{ matrix.environment }}
+      version: ${{ github.sha }}
+      deploy_dir: ${{ inputs.deploy_dir }}
+      namespace: ${{ inputs.namespace }}
+      extra_versions: ${{ inputs.extra_versions }}
+      pin_images: ${{ inputs.pin_images }}
+      render_policy_cmd: ${{ inputs.render_policy_cmd }}

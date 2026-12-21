@@ -34,7 +34,7 @@ export TIP OLD UNMERGED SIDE STUB_DIR=$T
 gate() { local want=$1 name=$2; shift 2; : > "$T/out"
   env -i PATH="$T/bin:/usr/bin:/bin" STUB_DIR="$T" TIP="$TIP" OLD="$OLD" UNMERGED="$UNMERGED" SIDE="$SIDE" \
     DEPLOYERS="$DEPLOYERS" IS_PROD=true ENVIRONMENT=prod VERSION="$TIP" ACTOR=wirelesstim EVENT=workflow_dispatch \
-    REF=refs/heads/main REPO=o/r GH_TOKEN=x STUB_BRANCHES="main develop" GITHUB_OUTPUT="$T/out" "$@" \
+    REF=refs/heads/main SHA="$TIP" REPO=o/r GH_TOKEN=x STUB_BRANCHES="main develop" GITHUB_OUTPUT="$T/out" "$@" \
     bash "$T/step.sh" > "$T/log" 2>&1
   local rc=$?
   if [ "$want" = pass ] && [ $rc -eq 0 ]; then ok "passes: $name"
@@ -56,7 +56,14 @@ gate fail "a commit on a side branch" VERSION="$SIDE"
 gate fail "an unknown commit" VERSION=$(printf 'e%.0s' $(seq 40))
 gate fail "short SHA" VERSION=aaaaaaa
 gate fail "branch name as version" VERSION=main
-gate fail "started by a push" EVENT=push
+# A merge into main deploys its own commit: the run is the Build of that push, the merger is the actor.
+gate pass "a merge into main by a deployer deploys the tip" EVENT=push ACTOR=Bearil
+gate fail "a push deploys only the commit it built" EVENT=push VERSION="$TIP" SHA="$OLD"
+gate fail "a push of a commit main has moved past" EVENT=push VERSION="$OLD" SHA="$OLD"
+gate fail "a push by someone not on the list" EVENT=push ACTOR=outsider
+gate fail "a push to develop" EVENT=push REF=refs/heads/develop
+gate fail "a push of a commit not on main" EVENT=push VERSION="$UNMERGED" SHA="$UNMERGED"
+gate fail "a push with no commit" EVENT=push SHA=
 gate fail "started by workflow_run" EVENT=workflow_run
 gate fail "run from a feature branch" REF=refs/heads/feature
 gate fail "run from develop" REF=refs/heads/develop
