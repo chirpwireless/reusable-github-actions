@@ -298,7 +298,7 @@ run() {
   busy=$(jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")" <<<"$jobs")
   [ -z "$busy" ] || fail "another step of $name is running: $busy"
   [ "$MODE" = dry-run ] || check_dry_run
-  create_job
+  create_job; sleep 70 # trial only
   wait_for_start
   local printed=yes
   quoted follow_output || printed=no
