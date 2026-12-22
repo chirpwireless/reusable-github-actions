@@ -43,7 +43,7 @@ runs=$(SHA=$SHA REPO=$REPO BRANCH=$branch gh api "repos/$REPO/actions/runs?head_
   --jq '.workflow_runs[] | select(.event == "push" and .conclusion == "success" and .head_sha == env.SHA and .head_branch == env.BRANCH and .repository.full_name == env.REPO and .head_repository.full_name == env.REPO) | .id')
 # A deploy that is a job of the push run itself: the run is not over, but the build jobs it needs are.
 own=$(SHA=$SHA REPO=$REPO BRANCH=$branch gh api "repos/$REPO/actions/runs/${GITHUB_RUN_ID:?}" \
-  --jq 'select(.status == "in_progress" and .event == "push" and .head_sha == env.SHA and .head_branch == env.BRANCH and .repository.full_name == env.REPO and .head_repository.full_name == env.REPO) | .id') \
+  --jq 'select(.status != "completed" and .event == "push" and .head_sha == env.SHA and .head_branch == env.BRANCH and .repository.full_name == env.REPO and .head_repository.full_name == env.REPO) | .id') \
   || die "cannot read this run"
 : > "$T/pins"
 for id in $runs $own; do

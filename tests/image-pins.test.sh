@@ -135,6 +135,8 @@ run_json; artifacts 99 image-digest-svc; pin 99 image-digest-svc "ghcr.io/chirpw
 refused "own run started by hand" "$T/glog" "recorded image digests" lookup
 own in_progress push "$SHA" main chirpwireless/svc
 lookup && [ "$(pins_out)" = "ghcr.io/chirpwireless/svc:1.2.3-ccccccc@$D1" ] && ok "lookup: the push run it is a part of" || { bad "own run"; cat "$T/glog"; }
+own queued push "$SHA" main chirpwireless/svc; lookup && ok "lookup: its own run while the other brand waits" || { bad "own run queued"; cat "$T/glog"; }
+own in_progress push "$SHA" main chirpwireless/svc
 run_json 11 push success "$SHA" main chirpwireless/svc; artifacts 11 image-digest-svc; pin 11 image-digest-svc "ghcr.io/chirpwireless/svc:1.2.3-ccccccc@$D2"
 refused "own run and an earlier run with another digest" "$T/glog" "different digests" lookup
 run_json
