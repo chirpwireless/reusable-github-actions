@@ -121,7 +121,7 @@ jobs:
             (cd "$u" && terragrunt plan -lock=false -out=tfplan >/dev/null && terragrunt show -json tfplan > plan.json && terragrunt show -no-color tfplan > plan.txt)
           done <<<"$UNITS"
 
-      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@cddb1b3936b389f1789c71fb51a3ff5bbf5cda1a # pinned: a tag named main would win over the branch
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@605367915081bf15635be7e9591e07abeaad521f # pinned: a tag named main would win over the branch
 
       - name: Gate, as the apply job would after the merge
         id: gate
