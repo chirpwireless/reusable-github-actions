@@ -17,7 +17,13 @@ stopped=
 commands_on() { [ -z "$stopped" ] || printf '\n::%s::\n' "$stopped"; stopped=; }
 fail() { commands_on; printf '::error::%s\n' "$(say "$1")"; exit 1; }
 # Not --request-timeout: with it kubectl ignores the account of the runner's pod and calls localhost.
-kube() { timeout 30 kubectl -n "$ENVIRONMENT" "$@"; }
+KUBE_SECONDS=${KUBE_SECONDS:-30}
+kube() {
+  local status=0
+  timeout "$KUBE_SECONDS" kubectl -n "$ENVIRONMENT" "$@" || status=$?
+  [ "$status" -ne 124 ] || echo "no answer in $KUBE_SECONDS seconds" >&2
+  return "$status"
+}
 
 check_inputs() {
   [[ "$ENVIRONMENT" =~ ^(prod|kiloiot-prod|dev|kiloiot-dev)$ ]] || fail "unknown environment: $ENVIRONMENT"
@@ -111,10 +117,11 @@ check_no_deploy() {
 }
 
 check_traffic() {
-  local open
-  open=$(kube get services -o json | jq -r --argjson labels "$(jq .labels <<<"$plan")" '
+  local open services
+  services=$(kube get services -o json) || fail "cannot read the services of $ENVIRONMENT"
+  open=$(jq -r --argjson labels "$(jq .labels <<<"$plan")" '
     [.items[] | select(.spec.publishNotReadyAddresses == true and (.spec.selector // {}) != {})
-     | select(.spec.selector | to_entries | all(.[]; $labels[.key] == .value)) | .metadata.name] | join(" ")')
+     | select(.spec.selector | to_entries | all(.[]; $labels[.key] == .value)) | .metadata.name] | join(" ")' <<<"$services")
   [ -z "$open" ] || fail "services $open send traffic to pods that are not ready, the step would get it"
 }
 
@@ -128,6 +135,14 @@ check_dry_run() {
     | [mode("dry-run")[] | select(.metadata.labels["prod-step/read"] == "yes") | select(any(.status.conditions[]?; .type == "Complete" and .status == "True")) | .status.completionTime | fromdate]
     | any(.[]; . > $applied and . > now - $hours * 3600)' <<<"$jobs" >/dev/null ||
     fail "no successful dry run of this step in the last $DRY_RUN_HOURS hours that was not used yet: every apply needs its own dry run"
+}
+
+# Without a clear refusal the cluster may have taken the Job, and only its answer is lost.
+not_created() {
+  local why
+  why=$(tail -1 "$work/error")
+  [[ "$why" != "Error from server"* ]] || fail "the cluster refused the job, nothing was started: $why"
+  fail "the cluster did not confirm job $job ($why): $STEP may be running. Start a new dry run in a few minutes: it is refused while that job runs, and then shows what is left"
 }
 
 job_name() {
@@ -149,16 +164,16 @@ create_job() {
          template: {
            metadata: {labels: (.labels + $labels), annotations: ($notes + {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"})},
            spec: (if $mode == "apply" then .spec.containers[0].args += ["--apply"] else . end | .spec)}}}' <<<"$plan" |
-    kube create -f - >/dev/null
+    kube create -f - >/dev/null 2>"$work/error" || not_created
   echo "Job $job in $ENVIRONMENT: $STEP, $MODE, started by $ACTOR"
 }
 
 # Ends the step and keeps its Job: the record that the dry run was used.
 stop_job() {
-  local tries=0 missing=0
+  local tries=0 missing=0 until=$((SECONDS + 200)) # GitHub gives a cancelled job five minutes
   until kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' >/dev/null 2>"$work/error"; do
     tries=$((tries + 1))
-    [ "$tries" -lt 12 ] || return 1
+    [ "$tries" -lt 12 ] && [ "$SECONDS" -lt "$until" ] || return 1
     # The Job may be on its way when the run is cancelled right after its start: ask three times.
     ! grep -q NotFound "$work/error" || missing=$((missing + 1))
     [ "$missing" -lt 3 ] || return 2
@@ -294,7 +309,7 @@ run() {
   check_no_deploy
   build_plan
   check_traffic
-  jobs=$(kube get jobs -l "prod-step/deployment=$name" -o json)
+  jobs=$(kube get jobs -l "prod-step/deployment=$name" -o json) || fail "cannot read the jobs of $ENVIRONMENT"
   busy=$(jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")" <<<"$jobs")
   [ -z "$busy" ] || fail "another step of $name is running: $busy"
   [ "$MODE" = dry-run ] || check_dry_run

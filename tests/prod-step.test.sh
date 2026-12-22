@@ -14,6 +14,8 @@ cat > "$T/bin/kubectl" <<'K'
 # job: Running, Complete, Failed:<reason>, error. pods: Pending, Running, error. logs: <lines written so far>[:cut|:node], forbidden.
 echo "$*" >> "$FAKE/calls"
 [ "$1" = -n ] || exit 9
+for x in "$@"; do case $x in --request-timeout*) echo "The connection to the server localhost:8080 was refused" >&2; exit 1 ;; esac; done
+hang() { [ ! -f "$FAKE/hang-$1" ] || exec sleep 60; }
 shift 2
 next() { local f=$FAKE/$1.seq v; [ -f "$f" ] || { echo "$2"; return; }; v=$(head -1 "$f"); [ "$(wc -l < "$f")" -le 1 ] || sed -i 1d "$f"; echo "$v"; }
 refuse() { echo "$1" >&2; exit 1; }
@@ -22,7 +24,7 @@ save() { cat > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"; }
 opt() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$want" ] || { echo "$2"; return; }; shift; done; }
 case "$1 $2" in
   "get deployment") cat "$FAKE/deployment.json" 2>/dev/null || exit 1 ;;
-  "get services") cat "$FAKE/services.json" ;;
+  "get services") [ ! -f "$FAKE/no-services" ] || refuse "connection refused"; cat "$FAKE/services.json" ;;
   "get jobs") jq --arg l "$(opt -l "$@")" '($l | split(",")) as $terms | .items |= map(select((.metadata.labels // {}) as $have
       | all($terms[]; if startswith("!") then $have[.[1:]] == null else (split("=") as [$k, $v] | $have[$k] == $v) end)))' "$FAKE/jobs.json" ;;
   "get job")
@@ -38,9 +40,10 @@ case "$1 $2" in
       then {waiting: {reason: "ImagePullBackOff", message: "no such image"}} else {terminated: {reason: "OOMKilled", exitCode: 137}} end)}]}}]}' ;;
   "get events") echo '{"items":[{"reason":"BackOff","message":"token=abc back-off"}]}' ;;
   "create -f") jq --arg now "$(tick)" '.metadata.creationTimestamp = $now | .status = {active: 1}' > "$FAKE/new.json"
-    jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" | save ;;
+    [ ! -f "$FAKE/refuse-create" ] || refuse "Error from server (Forbidden): exceeded quota"
+    jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" | save; hang create ;;
   "label job") jq --arg n "$3" --arg k "${4%=*}" --arg v "${4#*=}" '(.items[] | select(.metadata.name == $n) | .metadata.labels[$k]) = $v' "$FAKE/jobs.json" | save ;;
-  "patch job") a=$(next patch ok); [ "$a" != error ] || refuse "connection to the server was refused"
+  "patch job") hang patch; a=$(next patch ok); [ "$a" != error ] || refuse "connection to the server was refused"
     [ "$(jq --arg n "$3" 'any(.items[]; .metadata.name == $n)' "$FAKE/jobs.json")" = true ] || refuse 'Error from server (NotFound): jobs.batch "x" not found' ;;
   "logs "*) a=$(next logs all); [ "$a" != forbidden ] || refuse "pods/log is forbidden"
     [[ "$a" != tail:* ]] || { tail -n "${a#tail:}" "$FAKE/log"; exit; }
@@ -267,8 +270,11 @@ reset; passes "dry run" bind dry-run; RUN=$((RUN-1)); seq_ patch error error ok;
 COMMAND=cancel step $'x\n::error::hi' dry-run; grep -q '^::error::hi' "$T/log" && bad "cancel prints a command" || ok "cancel checks its inputs"
 reset; seq_ job Running; seq_ pods Pending; seq_ patch error; step bind dry-run; grep -q '^::error::.*could not be stopped: it may still start' "$T/log" && ok "a step that could not be stopped is called so" || { bad "stop failed"; cat "$T/log"; }
 
-# kubectl with --request-timeout does not fall back to the account of the pod it runs in.
-grep -qE '^[^#]*--request-timeout' "$ROOT/.github/actions/prod-step/step.sh" && bad "kubectl gets --request-timeout" || ok "kubectl keeps the account of the runner's pod"
+reset; passes "dry run" bind dry-run; C=$(code); touch "$FAKE/hang-create"; KUBE_SECONDS=1 step bind apply "$C" && bad "an unconfirmed job: green" || { grep -q '^::error::the cluster did not confirm job step-bind-apply-.*may be running' "$T/log" && ok "a job the cluster took without an answer is called possibly running" || { bad "an unconfirmed job"; cat "$T/log"; }; }
+rm "$FAKE/hang-create"; seq_ job Running; refuses "a new dry run while that job runs" "another step of svc is running: step-bind-apply" bind dry-run
+reset; touch "$FAKE/refuse-create"; step bind dry-run && bad "a refused job: green" || { grep -q '^::error::the cluster refused the job, nothing was started: .*quota' "$T/log" && ok "a refusal is called a refusal" || { bad "a refusal"; cat "$T/log"; }; }
+reset; touch "$FAKE/no-services"; refuses "services that cannot be read" "cannot read the services" bind dry-run
+reset; touch "$FAKE/hang-patch"; KUBE_SECONDS=1 COMMAND=cancel step bind dry-run && bad "cancel on a hanging API: green" || { grep -q '^::error::cannot stop job .*no answer in 1 seconds' "$T/log" && ok "cancel on a hanging API says that it could not stop the job" || { bad "cancel on a hanging API"; cat "$T/log"; }; }
 
 cd "$ROOT"
 python3 - <<'P' > "$T/allowed.sh"

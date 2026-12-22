@@ -37,7 +37,8 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
   can tell that a command writes on a dry run: that is on the review of the step.
 - The output goes to GitHub, where every reader of the repository sees it: counters and ids only. Test that in the
   service, and keep it far under 10 MB: a dry run that prints more, or
-  nothing at all, opens no apply. More than 10 MB in the first seconds would lose its beginning unnoticed. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
+  nothing at all, opens no apply. More than 10 MB in the first seconds
+  loses its beginning, and the run does not notice: print totals, not rows. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
 - The pull request says what the step changes and how to undo it, and has code-review and security verdicts on its head.
 
 ### Run it
@@ -53,7 +54,7 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
 | You see | It means |
 |---|---|
 | the step failed, or the run was cancelled | The step is stopped, unless the run says that it could not stop the job. A part may be written. Make a new dry run: it shows what is left |
-| "may still be running as job ..." | GitHub lost the cluster, not the step. Start a new dry run later: it is refused while that job runs, and then shows what is left |
+| "may still be running as job ...", "did not confirm job ..." | GitHub lost the cluster, not the step. Start a new dry run later: it is refused while that job runs, and then shows what is left |
 | "you may not have seen all of its output" | The connection to the log broke. The dry run gives no code: start it again |
 | "is not the one on this branch" | The live version does not have this step yet: merge and roll out first |
 | a third run cancelled the waiting one | One step runs per service and environment, one waits |
