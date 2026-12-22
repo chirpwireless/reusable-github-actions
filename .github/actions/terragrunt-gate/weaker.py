@@ -87,5 +87,5 @@ if lines:
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
         f.write("\n".join(lines) + "\n")
 if stops:
-    print("::error::not applied, a protection would become weaker or a manual change would be undone: " + "; ".join(stops[:20]))
+    print("::error title=Not applied::a protection would become weaker or a manual change would be undone: " + "; ".join(stops[:20]))
     sys.exit(1)

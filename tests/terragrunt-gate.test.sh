@@ -146,13 +146,25 @@ for name, unit in (("Stop on a delete or replace of anything but the allowed typ
     assert '[ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" %s\n' % unit in s["run"], name
     assert s["env"]["STOP_ON_WEAKER"] == "${{ inputs.stop_on_weaker_policy }}"
 run = steps["Apply in the listed order (dependencies first), each on a fresh plan through the same gate"]["run"]
-assert run.index("weaker.py") < run.index("terragrunt apply")
+assert run.index("weaker.py") < run.index("terragrunt apply") < run.index("::notice title=Applied::")
 PY
 python3 -c '
 import yaml
 steps = yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]["steps"]
 print(next(s["run"] for s in steps if s.get("name") == "The listed units"), end="")
 ' > "$T/units.sh"
+python3 -c '
+import yaml
+steps = yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]["steps"]
+print(next(s["run"] for s in steps if str(s.get("name")).startswith("Apply in the listed order")), end="")
+' > "$T/apply.sh"
+# the apply step on ready plans: terragrunt only copies the plan and notes the apply
+mkdir -p "$T/bin"; printf '#!/bin/sh\ncase $1 in show) cat plan.src ;; apply) echo "$PWD" >> "$APPLIED" ;; esac\n' > "$T/bin/terragrunt"; chmod +x "$T/bin/terragrunt"
+cp "$G" "$T/gate.py"; cp "$W" "$T/weaker.py"
+apply() { local u; for u in "$@"; do python3 -I "$T/plan.py" "$T/plan.json" "$u"; mkdir -p "$T/a-$u"; mv "$T/plan.json" "$T/a-$u/plan.src"; done; : > "$T/applied"
+  (cd "$T" && PATH="$T/bin:$PATH" APPLIED="$T/applied" RUNNER_TEMP="$T" UNITS="$(printf 'a-%s\n' "$@")" ALLOWED= STOP_ON_WEAKER=true GITHUB_SHA=abc GITHUB_STEP_SUMMARY=/dev/null bash "$T/apply.sh" > "$T/log" 2>&1); }
+if apply noop text && grep -qxF '::notice title=Applied::abc a-text: kubectl_manifest.r["p"]' "$T/log" && [ "$(grep -c '::notice' "$T/log")" = 1 ] && [ "$(wc -l < "$T/applied")" = 1 ]; then ok "apply: only the changed unit is applied and named"; else bad "apply notice"; cat "$T/log"; fi
+apply b-warn text && bad "apply went past a weaker binding" || { [ ! -s "$T/applied" ] && grep -q '^::error title=Not applied::.*a-b-warn: kubectl_manifest.r\["p"\] no longer denies' "$T/log" && ok "apply: a weaker binding stops it with the name" || { bad "apply stop"; cat "$T/log"; }; }
 units() { (cd "$T" && mkdir -p u && touch u/terragrunt.hcl && UNITS=u KUBE_CONTEXT=$1 STOP_ON_WEAKER=$2 GITHUB_SHA=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null bash "$T/units.sh" > "$T/log" 2>&1); }
 units admin@hetzner-k3s-prod false && bad "prod without the check" || ok "prod without the check is refused"
 units admin@hetzner-k3s-prod true && units admin@hetzner-k3s-dev false && ok "prod with the check and dev pass" || { bad "units step"; cat "$T/log"; }

@@ -220,6 +220,8 @@ jobs:
             [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" "$u"
             # stdout carries the Outputs: block; the summary already names every change
             (cd "$u" && terragrunt apply -lock-timeout=5m tfplan >/dev/null)
+            # an annotation: the on-call's watcher reads it through the API and compares the live objects
+            echo "::notice title=Applied::$GITHUB_SHA $u: $(jq -r '[.resource_changes[] | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | .address] | join(", ")' "$u/plan.json")"
           done <<<"$UNITS"
 
       - name: The next plan of every unit is empty
