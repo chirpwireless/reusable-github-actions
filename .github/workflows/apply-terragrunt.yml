@@ -190,7 +190,7 @@ jobs:
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
 
-      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@605367915081bf15635be7e9591e07abeaad521f # pinned: a tag named main would win over the branch
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@07cebd08ccf8018b23ea573ac03fae70b2ae528f # pinned: a tag named main would win over the branch
         if: steps.tip.outputs.current == 'true'
 
       - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
