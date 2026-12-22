@@ -36,8 +36,8 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
   these are `migrate-photos`, `migrate-widget-scene-urls`, `republish-device-config` and `strip-codec-comments`. Nothing here
   can tell that a command writes on a dry run: that is on the review of the step.
 - The output goes to GitHub, where every reader of the repository sees it: counters and ids only. Test that in the
-  service, and keep it under 10 MB: a dry run that prints more, or
-  nothing at all, opens no apply. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
+  service, and keep it far under 10 MB: a dry run that prints more, or
+  nothing at all, opens no apply. More than 10 MB in the first seconds would lose its beginning unnoticed. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
 - The pull request says what the step changes and how to undo it, and has code-review and security verdicts on its head.
 
 ### Run it

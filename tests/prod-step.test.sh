@@ -267,6 +267,9 @@ reset; passes "dry run" bind dry-run; RUN=$((RUN-1)); seq_ patch error error ok;
 COMMAND=cancel step $'x\n::error::hi' dry-run; grep -q '^::error::hi' "$T/log" && bad "cancel prints a command" || ok "cancel checks its inputs"
 reset; seq_ job Running; seq_ pods Pending; seq_ patch error; step bind dry-run; grep -q '^::error::.*could not be stopped: it may still start' "$T/log" && ok "a step that could not be stopped is called so" || { bad "stop failed"; cat "$T/log"; }
 
+# kubectl with --request-timeout does not fall back to the account of the pod it runs in.
+grep -qE '^[^#]*--request-timeout' "$ROOT/.github/actions/prod-step/step.sh" && bad "kubectl gets --request-timeout" || ok "kubectl keeps the account of the runner's pod"
+
 cd "$ROOT"
 python3 - <<'P' > "$T/allowed.sh"
 import yaml

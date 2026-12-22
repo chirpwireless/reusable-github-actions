@@ -16,7 +16,8 @@ say() { printf '%s' "$1" | tr -d '\r\n'; }
 stopped=
 commands_on() { [ -z "$stopped" ] || printf '\n::%s::\n' "$stopped"; stopped=; }
 fail() { commands_on; printf '::error::%s\n' "$(say "$1")"; exit 1; }
-kube() { kubectl -n "$ENVIRONMENT" "$@" --request-timeout=20s; }
+# Not --request-timeout: with it kubectl ignores the account of the runner's pod and calls localhost.
+kube() { timeout 30 kubectl -n "$ENVIRONMENT" "$@"; }
 
 check_inputs() {
   [[ "$ENVIRONMENT" =~ ^(prod|kiloiot-prod|dev|kiloiot-dev)$ ]] || fail "unknown environment: $ENVIRONMENT"
@@ -211,7 +212,7 @@ follow_output() {
   timeout "$(($(jq .deadline <<<"$plan") + START_POLLS * 5 + 60))" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" 2>"$work/error" |
     tee "$work/live" | show && streamed=yes
   while read_state && [ "$state" = Running ]; do sleep "$POLL_SECONDS"; done
-  if ! kubectl -n "$ENVIRONMENT" logs --timestamps "job/$job" --request-timeout=120s >"$work/kept" 2>"$work/error"; then
+  if ! timeout 120 kubectl -n "$ENVIRONMENT" logs --timestamps "job/$job" >"$work/kept" 2>"$work/error"; then
     broken="the cluster did not give the log"
   elif [ -n "$streamed" ] && cmp -s "$work/live" "$work/kept"; then
     LC_ALL=C grep -qavE "$STAMP" "$work/live" || return 0
