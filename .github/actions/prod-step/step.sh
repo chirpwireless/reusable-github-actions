@@ -9,7 +9,7 @@ KEEP_SECONDS=$((7 * 24 * 3600))
 POLL_SECONDS=${POLL_SECONDS:-5}
 START_POLLS=${START_POLLS:-120} # 10 minutes for the pod to start
 READ_POLLS=${READ_POLLS:-60}
-READ_SECONDS=300 # without the Kubernetes API
+READ_SECONDS=${READ_SECONDS:-300} # without the Kubernetes API
 
 say() { printf '%s' "$1" | tr -d '\r\n'; }
 # Workflow commands are off while the output of the step is printed: they come back before an error.
@@ -18,6 +18,7 @@ commands_on() { [ -z "$stopped" ] || printf '\n::%s::\n' "$stopped"; stopped=; }
 fail() { commands_on; printf '::error::%s\n' "$(say "$1")"; exit 1; }
 # Not --request-timeout: with it kubectl ignores the account of the runner's pod and calls localhost.
 KUBE_SECONDS=${KUBE_SECONDS:-30}
+STOP_SECONDS=${STOP_SECONDS:-200}
 kube() {
   local status=0
   timeout "$KUBE_SECONDS" kubectl -n "$ENVIRONMENT" "$@" || status=$?
@@ -106,13 +107,14 @@ build_plan() {
 # A deploy may start during a step, the step keeps its image; a step does not start in the middle of a deploy.
 UNFINISHED='select(any(.status.conditions[]?; (.type == "Complete" or .type == "Failed") and .status == "True") | not)'
 check_no_deploy() {
-  local hooks
+  local hooks jobs
   [ "$(jq '.spec.replicas // 1' <<<"$deployment")" -gt 0 ] || fail "$name is stopped in $ENVIRONMENT"
   jq -e '(.spec.replicas // 1) as $want | .status.observedGeneration == .metadata.generation
     and ((.status.updatedReplicas // 0) == $want) and ((.status.replicas // 0) == $want) and ((.status.availableReplicas // 0) == $want)' \
     <<<"$deployment" >/dev/null || fail "$name is being deployed or is not healthy: wait until all its pods are ready"
-  hooks=$(kube get jobs -l "app.kubernetes.io/instance=$(jq -r '.metadata.labels["app.kubernetes.io/instance"] // .metadata.name' <<<"$deployment"),!prod-step/name" -o json |
-    jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")")
+  jobs=$(kube get jobs -l "app.kubernetes.io/instance=$(jq -r '.metadata.labels["app.kubernetes.io/instance"] // .metadata.name' <<<"$deployment"),!prod-step/name" -o json) ||
+    fail "cannot read the jobs of $name in $ENVIRONMENT"
+  hooks=$(jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")" <<<"$jobs")
   [ -z "$hooks" ] || fail "$name is being deployed, its job runs: $hooks"
 }
 
@@ -137,11 +139,16 @@ check_dry_run() {
     fail "no successful dry run of this step in the last $DRY_RUN_HOURS hours that was not used yet: every apply needs its own dry run"
 }
 
-# Without a clear refusal the cluster may have taken the Job, and only its answer is lost.
+# The last answer of kubectl: it can quote the values of a refused object.
+answer() { tr '\n' ' ' <"$work/error" | redact; }
+
+# Only these answers mean that no Job was made. After a timeout or a server error the Job may exist.
+REFUSED='^(Error from server \((Forbidden|Invalid|BadRequest|NotFound|MethodNotAllowed)\)|Error from server: admission webhook .* denied|The [Jj]obs? .* is invalid)'
+
 not_created() {
   local why
-  why=$(tail -1 "$work/error")
-  [[ "$why" != "Error from server"* ]] || fail "the cluster refused the job, nothing was started: $why"
+  why=$(answer)
+  ! grep -qE "$REFUSED" "$work/error" || fail "the cluster refused the job, nothing was started: $why"
   fail "the cluster did not confirm job $job ($why): $STEP may be running. Start a new dry run in a few minutes: it is refused while that job runs, and then shows what is left"
 }
 
@@ -170,7 +177,7 @@ create_job() {
 
 # Ends the step and keeps its Job: the record that the dry run was used.
 stop_job() {
-  local tries=0 missing=0 until=$((SECONDS + 200)) # GitHub gives a cancelled job five minutes
+  local tries=0 missing=0 until=$((SECONDS + STOP_SECONDS)) # GitHub gives a cancelled job five minutes
   until kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' >/dev/null 2>"$work/error"; do
     tries=$((tries + 1))
     [ "$tries" -lt 12 ] && [ "$SECONDS" -lt "$until" ] || return 1
@@ -192,7 +199,7 @@ read_kube() {
   printf '%s' "$out"
 }
 
-lost() { fail "the Kubernetes API does not answer ($(tail -1 "$work/error")): $STEP may still be running as job $job, its result is unknown. Start a new dry run later: it is refused while that job runs, and then shows what is left"; }
+lost() { fail "the Kubernetes API does not answer ($(answer)): $STEP may still be running as job $job, its result is unknown. Start a new dry run later: it is refused while that job runs, and then shows what is left"; }
 
 read_state() {
   local found
@@ -341,7 +348,7 @@ cancel() {
   case $status in
     0) echo "::warning::job $job is told to stop on $ENVIRONMENT; an apply that was running may have written a part" ;;
     2) echo "no job $job: the run was cancelled before the step" ;;
-    *) fail "cannot stop job $job ($(tail -1 "$work/error")): it may still be running in $ENVIRONMENT, up to its time limit" ;;
+    *) fail "cannot stop job $job ($(answer)): it may still be running in $ENVIRONMENT, up to its time limit" ;;
   esac
 }
 

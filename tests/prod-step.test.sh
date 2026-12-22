@@ -25,7 +25,7 @@ opt() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$want" ] || { ec
 case "$1 $2" in
   "get deployment") cat "$FAKE/deployment.json" 2>/dev/null || exit 1 ;;
   "get services") [ ! -f "$FAKE/no-services" ] || refuse "connection refused"; cat "$FAKE/services.json" ;;
-  "get jobs") jq --arg l "$(opt -l "$@")" '($l | split(",")) as $terms | .items |= map(select((.metadata.labels // {}) as $have
+  "get jobs") [ ! -f "$FAKE/no-jobs" ] || [[ "$*" != *"$(cat "$FAKE/no-jobs")"* ]] || refuse "connection refused"; jq --arg l "$(opt -l "$@")" '($l | split(",")) as $terms | .items |= map(select((.metadata.labels // {}) as $have
       | all($terms[]; if startswith("!") then $have[.[1:]] == null else (split("=") as [$k, $v] | $have[$k] == $v) end)))' "$FAKE/jobs.json" ;;
   "get job")
     [ "$(jq --arg n "$3" 'any(.items[]; .metadata.name == $n)' "$FAKE/jobs.json")" = true ] || { [[ "$*" == *--ignore-not-found* ]] && exit 0; refuse "not found"; }
@@ -40,7 +40,7 @@ case "$1 $2" in
       then {waiting: {reason: "ImagePullBackOff", message: "no such image"}} else {terminated: {reason: "OOMKilled", exitCode: 137}} end)}]}}]}' ;;
   "get events") echo '{"items":[{"reason":"BackOff","message":"token=abc back-off"}]}' ;;
   "create -f") jq --arg now "$(tick)" '.metadata.creationTimestamp = $now | .status = {active: 1}' > "$FAKE/new.json"
-    [ ! -f "$FAKE/refuse-create" ] || refuse "Error from server (Forbidden): exceeded quota"
+    [ ! -f "$FAKE/refuse-create" ] || refuse "$(cat "$FAKE/refuse-create")"
     jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" | save; hang create ;;
   "label job") jq --arg n "$3" --arg k "${4%=*}" --arg v "${4#*=}" '(.items[] | select(.metadata.name == $n) | .metadata.labels[$k]) = $v' "$FAKE/jobs.json" | save ;;
   "patch job") hang patch; a=$(next patch ok); [ "$a" != error ] || refuse "connection to the server was refused"
@@ -272,7 +272,26 @@ reset; seq_ job Running; seq_ pods Pending; seq_ patch error; step bind dry-run;
 
 reset; passes "dry run" bind dry-run; C=$(code); touch "$FAKE/hang-create"; KUBE_SECONDS=1 step bind apply "$C" && bad "an unconfirmed job: green" || { grep -q '^::error::the cluster did not confirm job step-bind-apply-.*may be running' "$T/log" && ok "a job the cluster took without an answer is called possibly running" || { bad "an unconfirmed job"; cat "$T/log"; }; }
 rm "$FAKE/hang-create"; seq_ job Running; refuses "a new dry run while that job runs" "another step of svc is running: step-bind-apply" bind dry-run
-reset; touch "$FAKE/refuse-create"; step bind dry-run && bad "a refused job: green" || { grep -q '^::error::the cluster refused the job, nothing was started: .*quota' "$T/log" && ok "a refusal is called a refusal" || { bad "a refusal"; cat "$T/log"; }; }
+creation() {
+  reset; printf '%s\n' "$2" > "$FAKE/refuse-create"
+  step bind dry-run && { bad "creation, $2: green"; return; }
+  grep -q "^::error::the cluster $1.*" "$T/log" && ok "creation, $2: $1" || { bad "creation, $2"; cat "$T/log"; }
+}
+creation "refused the job, nothing was started" "Error from server (Forbidden): exceeded quota"
+creation "refused the job, nothing was started" 'Error from server: admission webhook "x" denied the request: no'
+creation "refused the job, nothing was started" 'The Job "x" is invalid: spec.template: Required value'
+creation "refused the job, nothing was started" "The jobs \"x\" is invalid: : ValidatingAdmissionPolicy 'x' denied request: no"
+creation "did not confirm job" "Error from server (Timeout): the server was unable to return a response in the time allotted"
+creation "did not confirm job" "Error from server (ServiceUnavailable): the server is currently unable to handle the request"
+creation "did not confirm job" "Error from server (InternalError): an error on the server"
+creation "did not confirm job" "Error from server: etcdserver: request timed out"
+creation "did not confirm job" 'Error from server (AlreadyExists): jobs.batch "x" already exists'
+creation "did not confirm job" "error: unexpected EOF"
+creation "refused the job, nothing was started: .*password=\[hidden\]" "Error from server (Forbidden): Invalid value: password=hunter2"
+reset; echo '!prod-step/name' > "$FAKE/no-jobs"; refuses "deploy jobs that cannot be read" "cannot read the jobs of svc" bind dry-run
+reset; echo 'prod-step/deployment=' > "$FAKE/no-jobs"; refuses "steps that cannot be read" "cannot read the jobs of prod" bind dry-run
+reset; seq_ job error Complete; READ_SECONDS=0 step bind dry-run && bad "reading past its time: green" || { grep -q 'the Kubernetes API does not answer' "$T/log" && ok "reading a job ends with its time" || { bad "reading time"; cat "$T/log"; }; }
+reset; step bind dry-run >/dev/null; seq_ patch error ok; STOP_SECONDS=0 COMMAND=cancel step bind dry-run && bad "stopping past its time: green" || { grep -q 'cannot stop job' "$T/log" && ok "stopping a job ends with its time" || { bad "stopping time"; cat "$T/log"; }; }
 reset; touch "$FAKE/no-services"; refuses "services that cannot be read" "cannot read the services" bind dry-run
 reset; touch "$FAKE/hang-patch"; KUBE_SECONDS=1 COMMAND=cancel step bind dry-run && bad "cancel on a hanging API: green" || { grep -q '^::error::cannot stop job .*no answer in 1 seconds' "$T/log" && ok "cancel on a hanging API says that it could not stop the job" || { bad "cancel on a hanging API"; cat "$T/log"; }; }
 
