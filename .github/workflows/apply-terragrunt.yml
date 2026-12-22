@@ -56,10 +56,6 @@ on:
         description: "Units of admission policies only: an update that weakens a policy, or undoes a change made by hand in the cluster, stops the job"
         type: boolean
         default: false
-      weaker_allowed_file:
-        description: "File of the caller's repository with the lines the stop above prints; a committed line lets that one change through"
-        type: string
-        default: ""
     secrets:
       GOLANG_BUILDER_APP_ID:
         required: true
@@ -200,7 +196,6 @@ jobs:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
-          ALLOWED_FILE: ${{ inputs.weaker_allowed_file }}
         run: |
           set -euo pipefail
           # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
@@ -215,7 +210,6 @@ jobs:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
-          ALLOWED_FILE: ${{ inputs.weaker_allowed_file }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do

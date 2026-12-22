@@ -131,35 +131,20 @@ if command -v terraform > /dev/null; then
   weaker 1 unknown "cannot be checked"
   weaker 1 broken "the manifest cannot be read"
 
-  # a committed line lets one exact change through
-  line() { mkdir -p "$T/w-$1"; python3 -I "$T/plan.py" "$T/w-$1/plan.json" "$1"; (cd "$T" && GITHUB_STEP_SUMMARY=/dev/null python3 -I "$OLDPWD/$W" "w-$1" | grep -E '^[0-9a-f]{32} '); }
-  { echo "# agreed"; line b-warn; line drift; } > "$T/allowed"
-  export ALLOWED_FILE=$T/allowed
-  [ "$(grep -c ' w-' "$ALLOWED_FILE")" = 2 ] && ok "weaker: the stop prints the line to commit" || { bad "weaker: lines"; cat "$ALLOWED_FILE"; }
-  weaker 0 b-warn "allowed by the committed line"
-  weaker 0 drift "allowed by the committed line"
-  weaker 1 b-exempt "matchResources changes"
-  weaker 1 drift-only "was changed in the cluster by hand"
-  python3 -I - "$T/w-b-warn/plan.json" <<'PY'
-import json, sys
-p = json.load(open(sys.argv[1])); p["resource_changes"][0]["change"]["before"]["live_manifest_incluster"] = "f9"; json.dump(p, open(sys.argv[1], "w"))
-PY
-  (cd "$T" && GITHUB_STEP_SUMMARY=/dev/null python3 -I "$OLDPWD/$W" w-b-warn > "$T/log" 2>&1) && bad "weaker: a line used from another live state" || ok "weaker: a line is of no use from another live state"
-  sed -i '/ w-/d' "$ALLOWED_FILE"; weaker 1 b-warn "no longer denies"
-  ALLOWED_FILE=$T/absent weaker 1 b-stronger "absent"
-  unset ALLOWED_FILE
 else
   bad "weaker: terraform is not installed"
 fi
 
 python3 - <<'PY' && ok "the apply workflow checks both plans and refuses prod without the check" || bad "wiring of weaker.py"
 import yaml
-steps = {s.get("name"): s for s in yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]["steps"]}
+job = yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]
+assert job["if"] == """contains(fromJSON('["push", "workflow_dispatch", "workflow_run"]'), github.event_name) && github.ref == 'refs/heads/main'"""
+steps = {s.get("name"): s for s in job["steps"]}
 for name, unit in (("Stop on a delete or replace of anything but the allowed types, before anything is applied", "$UNITS"),
                    ("Apply in the listed order (dependencies first), each on a fresh plan through the same gate", '"$u"')):
     s = steps[name]
     assert '[ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" %s\n' % unit in s["run"], name
-    assert s["env"]["STOP_ON_WEAKER"] == "${{ inputs.stop_on_weaker_policy }}" and s["env"]["ALLOWED_FILE"] == "${{ inputs.weaker_allowed_file }}"
+    assert s["env"]["STOP_ON_WEAKER"] == "${{ inputs.stop_on_weaker_policy }}"
 run = steps["Apply in the listed order (dependencies first), each on a fresh plan through the same gate"]["run"]
 assert run.index("weaker.py") < run.index("terragrunt apply")
 PY

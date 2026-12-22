@@ -1,7 +1,7 @@
 # Reads plan.json of each unit folder given and stops (rc 1) when an update would weaken an admission policy or undo a change made by
 # hand in the cluster. It prints names and field names only. What it cannot judge, a changed CEL text above all, it prints for the reader.
-# ALLOWED_FILE: committed lines "<id> <address>"; an id stands for one exact change from one exact live state and is of no use for another.
-import hashlib, json, os, subprocess, sys, tempfile
+# A field added by hand that the manifest does not have is invisible to the provider, and so to this check.
+import json, os, subprocess, sys, tempfile
 
 TERRAFORM = os.environ.get("TERRAFORM", "terraform")
 # what the provider computes; every other attribute is set by the unit
@@ -39,11 +39,7 @@ def policy(b, a):
         yield "has fewer validations"
 
 
-allowed = set()
-if os.environ.get("ALLOWED_FILE"):
-    with open(os.environ["ALLOWED_FILE"]) as f:
-        allowed = {tuple(line.split(None, 1)) for line in f.read().splitlines() if line.strip() and not line.startswith("#")}
-stops, notes, ids = [], [], []
+stops, notes = [], []
 for unit in sys.argv[1:]:
     with open(os.path.join(unit, "plan.json")) as f:
         plan = json.load(f)
@@ -58,8 +54,7 @@ for unit in sys.argv[1:]:
         before, after = change.get("before") or {}, change.get("after") or {}
         weaker = []
         try:
-            live = before["live_manifest_incluster"]
-            if before["yaml_incluster"] != live:
+            if before["yaml_incluster"] != before["live_manifest_incluster"]:
                 weaker.append("was changed in the cluster by hand: applying would undo it")
             weaker += ["%s changes" % k for k in sorted(set(before) | set(after)) if k not in COMPUTED and before.get(k) != after.get(k)]
             b, a = decode(before["yaml_body"]), decode(after["yaml_body"])
@@ -81,21 +76,12 @@ for unit in sys.argv[1:]:
             else:
                 raise ValueError("%s is not a kind this check knows" % kind)
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as e:
-            stops.append("%s %s" % (where, e if type(e) is ValueError else "cannot be checked (%s)" % type(e).__name__))
-            continue
-        if weaker:
-            line = (hashlib.sha256(json.dumps([where, live, before["yaml_body"], after]).encode()).hexdigest()[:32], where)
-            if line in allowed:
-                notes += ["%s %s: allowed by the committed line %s" % (where, w, line[0]) for w in weaker]
-            else:
-                stops += ["%s %s" % (where, w) for w in weaker]
-                ids.append(" ".join(line))
+            weaker.append(str(e) if type(e) is ValueError else "cannot be checked (%s)" % type(e).__name__)
+        stops += ["%s %s" % (where, w) for w in weaker]
 
 lines = ["Read these by eye, no program judged them:"] + notes if notes else []
 if stops:
-    lines += ["Not applied:"] + stops
-if ids:
-    lines += ["If the owner agrees, these lines in the file of allowed changes let exactly this through:"] + ids
+    lines += ["Not applied, the on-call applies it on the owner's word:"] + stops
 if lines:
     print("\n".join(lines))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
