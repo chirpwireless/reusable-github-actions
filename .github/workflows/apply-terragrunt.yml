@@ -202,7 +202,10 @@ jobs:
           rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
           [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" $UNITS
-          [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
+          if [ "$rc" = 0 ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Nothing to apply::$GITHUB_SHA"
+          fi
 
       - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
         if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
