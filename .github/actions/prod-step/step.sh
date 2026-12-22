@@ -6,11 +6,15 @@ set -euo pipefail
 STEPS_DIR=deploy/steps
 DRY_RUN_HOURS=24
 KEEP_SECONDS=$((7 * 24 * 3600))
-START_SECONDS=600
 POLL_SECONDS=${POLL_SECONDS:-5}
+START_POLLS=${START_POLLS:-120} # 10 minutes for the pod to start
+READ_POLLS=${READ_POLLS:-60}    # 5 minutes without the Kubernetes API
 
 say() { printf '%s' "$1" | tr -d '\r\n'; }
-fail() { printf '::error::%s\n' "$(say "$1")"; exit 1; }
+# Workflow commands are off while the output of the step is printed: they come back before an error.
+stopped=
+commands_on() { [ -z "$stopped" ] || printf '\n::%s::\n' "$stopped"; stopped=; }
+fail() { commands_on; printf '::error::%s\n' "$(say "$1")"; exit 1; }
 kube() { kubectl -n "$ENVIRONMENT" "$@"; }
 
 check_inputs() {
@@ -39,8 +43,8 @@ check_file() {
     elif (.command[0] | test("^/[A-Za-z0-9/._-]+$") | not) then "needs the full path of the command"
     elif (.command[0] | test("/(sh|ash|bash|dash|busybox|env|python[0-9.]*|perl|node)$")) then "starts a shell or an interpreter, not a command of the service"
     elif (.args | strings | not) then "needs args as a list of strings"
-    elif ((.command + .args) | any(.[]; test("^--?(apply|delete|remove|force|write|commit|execute)(=|$)|^--?dry-run=(false|0|f)$"; "i")))
-      then "names a flag that writes: a step writes only by --apply, which is added on an apply run"
+    elif ((.command + .args) | any(.[]; test("^(--?)?(apply|delete|remove|force|write|commit|execute|confirm|yes)(=|$)|^--?dry-run=(false|0|f)$"; "i")))
+      then "names a flag or a command that writes: a step writes only by --apply, which is added on an apply run"
     elif (.writes | type != "boolean") then "needs writes, true or false"
     elif (.timeout_minutes | type != "number" or . != floor or . < 1 or . > 60) then "needs timeout_minutes from 1 to 60"
     elif (has("memory") and (.memory | type != "string" or (test("^([1-9][0-9]{0,3}Mi|[1-8]Gi)$") | not))) then "has memory outside 1Mi-8Gi"
@@ -62,15 +66,14 @@ check_commit() {
 
 # The command of the step has to be in the image that runs now.
 check_image() {
-  local tag built commit
+  local tag built
   image=$(jq -er --arg c "$container" '.spec.template.spec.containers[] | select(.name == $c) | .image' <<<"$deployment")
   tag=${image%@*}; tag=${tag##*:}
   [[ "$image" == ghcr.io/chirpwireless/* && "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-([0-9a-f]{7})(-|$) ]] || fail "cannot tell the commit of the running image $image"
   built=${BASH_REMATCH[1]}
-  commit=$(git log -1 --format=%H -- "$file")
-  [ -n "$commit" ] || fail "$file is not committed"
-  git merge-base --is-ancestor "$commit" "$built" 2>/dev/null ||
-    fail "$ENVIRONMENT runs $tag, which does not have the current step $STEP: deploy the service first"
+  git rev-parse -q --verify "$built^{commit}" >/dev/null || fail "commit $built of the running image is not in this repository"
+  git diff --quiet "$built" HEAD -- "$file" ||
+    fail "$ENVIRONMENT runs $tag, whose step $STEP is not the one on this branch: merge the step into the branch $ENVIRONMENT is built from and let it roll out"
 }
 
 # The pod keeps the labels of the service, because network policies choose by them, and is never Ready, so no Service sends it traffic.
@@ -78,7 +81,7 @@ build_plan() {
   plan=$(jq -cS --arg container "$container" --arg step "$STEP" --arg environment "$ENVIRONMENT" --slurpfile file "$file" \
     --arg digest "$(sha256sum <"$file")" '
     $file[0] as $f
-    | {digest: $digest, step: $step, environment: $environment, task: $f.task, writes: $f.writes, deadline: ($f.timeout_minutes * 60),
+    | {digest: $digest, annotations: (.spec.template.metadata.annotations // {}), step: $step, environment: $environment, task: $f.task, writes: $f.writes, deadline: ($f.timeout_minutes * 60),
        labels: (.spec.template.metadata.labels // {}),
        spec: (.spec.template.spec
          | .restartPolicy = "Never"
@@ -93,13 +96,15 @@ build_plan() {
 }
 
 # A deploy may start during a step, the step keeps its image; a step does not start in the middle of a deploy.
+UNFINISHED='select(any(.status.conditions[]?; (.type == "Complete" or .type == "Failed") and .status == "True") | not)'
 check_no_deploy() {
   local hooks
+  [ "$(jq '.spec.replicas // 1' <<<"$deployment")" -gt 0 ] || fail "$name is stopped in $ENVIRONMENT"
   jq -e '(.spec.replicas // 1) as $want | .status.observedGeneration == .metadata.generation
     and ((.status.updatedReplicas // 0) == $want) and ((.status.replicas // 0) == $want) and ((.status.availableReplicas // 0) == $want)' \
     <<<"$deployment" >/dev/null || fail "$name is being deployed or is not healthy: wait until all its pods are ready"
-  hooks=$(kube get jobs -l "app.kubernetes.io/instance=$(jq -r '.metadata.labels["app.kubernetes.io/instance"] // .metadata.name' <<<"$deployment")" -o json |
-    jq -r '[.items[] | select((.status.active // 0) > 0 and (.metadata.labels["prod-step/name"] | not)) | .metadata.name] | join(" ")')
+  hooks=$(kube get jobs -l "app.kubernetes.io/instance=$(jq -r '.metadata.labels["app.kubernetes.io/instance"] // .metadata.name' <<<"$deployment"),!prod-step/name" -o json |
+    jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")")
   [ -z "$hooks" ] || fail "$name is being deployed, its job runs: $hooks"
 }
 
@@ -116,68 +121,149 @@ check_dry_run() {
     fail "the code is not the one of a dry run of this step on this version: it is mistyped, or the step, the service version or its settings changed. Make a new dry run"
   jq -e --arg hash "$hash" --argjson hours "$DRY_RUN_HOURS" '
     def mode($m): [.items[] | select(.metadata.labels["prod-step/plan"] == $hash and .metadata.labels["prod-step/mode"] == $m)];
+    # prod-step/read: its output reached the person
     ([mode("apply")[].metadata.creationTimestamp | fromdate] | max // 0) as $applied
-    | [mode("dry-run")[] | select(any(.status.conditions[]?; .type == "Complete" and .status == "True")) | .status.completionTime | fromdate]
+    | [mode("dry-run")[] | select(.metadata.labels["prod-step/read"] == "yes") | select(any(.status.conditions[]?; .type == "Complete" and .status == "True")) | .status.completionTime | fromdate]
     | any(.[]; . > $applied and . > now - $hours * 3600)' <<<"$jobs" >/dev/null ||
     fail "no successful dry run of this step in the last $DRY_RUN_HOURS hours that was not used yet: every apply needs its own dry run"
 }
 
-create_job() {
+job_name() {
   local suffix=dry
   [ "$MODE" = dry-run ] || suffix=apply
-  job=step-$STEP-$suffix-$RUN_ID-$RUN_ATTEMPT
+  echo "step-$STEP-$suffix-$RUN_ID-$RUN_ATTEMPT"
+}
+
+# The pod may start late: the time limit of the step comes on top of the time to start.
+create_job() {
+  job=$(job_name)
   jq --arg job "$job" --arg mode "$MODE" --arg hash "$hash" --arg name "$name" --arg actor "$ACTOR" --arg run "$RUN_URL" \
-    --arg commit "$(git rev-parse HEAD)" --argjson keep "$KEEP_SECONDS" '
+    --arg commit "$(git rev-parse HEAD)" --argjson keep "$KEEP_SECONDS" --argjson start "$((START_POLLS * 5))" '
     {"prod-step/name": .step, "prod-step/mode": $mode, "prod-step/plan": $hash, "prod-step/deployment": $name} as $labels
-    | {"prod-step/actor": $actor, "prod-step/run": $run, "prod-step/commit": $commit, "prod-step/task": .task} as $notes
+    | {"prod-step/actor": $actor, "prod-step/run": $run, "prod-step/commit": $commit, "prod-step/file-sha256": .digest, "prod-step/task": .task} as $notes
     | {apiVersion: "batch/v1", kind: "Job",
        metadata: {name: $job, labels: $labels, annotations: $notes},
-       spec: {backoffLimit: 0, ttlSecondsAfterFinished: $keep, activeDeadlineSeconds: .deadline,
+       spec: {backoffLimit: 0, ttlSecondsAfterFinished: $keep, activeDeadlineSeconds: (.deadline + $start),
          template: {
            metadata: {labels: (.labels + $labels), annotations: ($notes + {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"})},
            spec: (if $mode == "apply" then .spec.containers[0].args += ["--apply"] else . end | .spec)}}}' <<<"$plan" |
     kube create -f - >/dev/null
-  echo "PROD_STEP_JOB=$job" >>"$GITHUB_ENV"
   echo "Job $job in $ENVIRONMENT: $STEP, $MODE, started by $ACTOR"
 }
 
-job_state() {
-  kube get job "$job" -o json | jq -r '[.status.conditions[]? | select(.status == "True" and (.type == "Complete" or .type == "Failed"))][0] | if . == null then "Running" else .type + " " + (.reason // "") end'
+# Ends the step and keeps its Job: the record that the dry run was used.
+stop_job() { kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' >/dev/null; }
+
+# A step on prod outlives a restart of the Kubernetes API: read again before giving up on it.
+read_kube() {
+  local out tries=0
+  until out=$(kube get "$@" -o json 2>"$work/error"); do
+    tries=$((tries + 1))
+    [ "$tries" -lt "$READ_POLLS" ] || return 1
+    sleep "$POLL_SECONDS"
+  done
+  printf '%s' "$out"
+}
+
+lost() { fail "the Kubernetes API does not answer ($(tail -1 "$work/error")): $STEP may still be running as job $job, its result is unknown. Do not start it again before you have checked that job"; }
+
+read_state() {
+  local found
+  found=$(read_kube job "$job") || lost
+  state=$(jq -r '[.status.conditions[]? | select(.status == "True" and (.type == "Complete" or .type == "Failed"))][0]
+    | if . == null then "Running" else .type + " " + (.reason // "") end' <<<"$found")
 }
 
 # GitHub keeps the output and every reader of the repository sees it. A net, not a permission to print people's data.
 redact() {
-  sed -uE -e 's#(://)[^/@[:space:]]+@#\1[credentials]@#g' -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/[email]/g' \
+  local key='(pass(word|wd)?|secret|token|authorization|credentials?|(api|app|apps|nwk|nwks|private|access|secret)[_-]?(s[_-]?)?key)[a-z0-9_-]*'
+  sed -uE -e 's#(://)[^[:space:]"]*@#\1[credentials]@#g' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[token]/g' -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]{8,}/\1 [token]/g' \
-    -e 's/((password|passwd|secret|token|api[_-]?key)"?[=:] *"?)[^",[:space:]]+/\1[hidden]/Ig' \
-    -e 's/\+[0-9][0-9 ()-]{6,}[0-9]/[phone]/g'
+    -e "s/($key"'\\?"[[:space:]]*:[[:space:]]*\\?")[^"\\]*/\1[hidden]/Ig' \
+    -e "s/($key"'[[:space:]]*[=:][[:space:]]*"?)[^",[:space:]]+( +[A-Za-z0-9._~+\/=-]{16,})?/\1[hidden]/Ig' \
+    -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/[email]/g' -e 's/\+[0-9][0-9 ()-]{6,}[0-9]/[phone]/g' \
+    -e 's/(AKIA|ASIA)[A-Z0-9]{16}/[key]/g' -e 's/[A-Za-z0-9+\/]{60,}={0,2}/[long value]/g'
+}
+
+# Passes the lines written after $seen, without their timestamps: a stream opened again repeats what was printed.
+new_lines() {
+  local LC_ALL=C line stamp key last=$seen
+  while IFS= read -r line || [ -n "$line" ]; do
+    stamp=${line%% *}
+    [[ "$stamp" =~ ^[0-9T:-]{19}(\.[0-9]+)?Z$ ]] || continue
+    key=${stamp%Z}
+    [[ "$key" > "$seen" ]] || continue
+    last=$key
+    line=${line#"$stamp"}; printf '%s\n' "${line# }"
+  done
+  printf '%s' "$last" >"$work/seen"
+}
+
+# follow | rest: the stream while the step runs, or what is left when it has ended. Fails when the output could not be read.
+read_output() {
+  local options=(--timestamps) status
+  [ "$1" = rest ] || options+=(-f)
+  seen=$(cat "$work/seen" 2>/dev/null || true)
+  [ -z "$seen" ] || options+=(--since-time="${seen%.*}Z")
+  set +e
+  kube logs "job/$job" "${options[@]}" 2>"$work/error" | new_lines | redact
+  status=${PIPESTATUS[0]}
+  set -e
+  return "$status"
+}
+
+wait_for_start() {
+  local polls=0 pods
+  while :; do
+    read_state
+    [ "$state" = Running ] || return 0
+    pods=$(read_kube pods -l "job-name=$job") || lost
+    [ "$(jq -r '.items[0].status.phase // "Pending"' <<<"$pods")" = Pending ] || return 0
+    polls=$((polls + 1))
+    if [ "$polls" -ge "$START_POLLS" ]; then explain; stop_job; fail "the step did not start in 10 minutes and is stopped: the reason is above"; fi
+    sleep "$POLL_SECONDS"
+  done
 }
 
 # The output is the service's: the runner must not read workflow commands in it.
-follow() {
-  local token waited=0 since=() phase
-  token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-  state=Running
-  while [ "$state" = Running ]; do
-    phase=$(kube get pods -l "job-name=$job" -o json | jq -r '.items[0].status.phase // "Pending"')
-    [ "$phase" = Pending ] || break
-    [ "$waited" -lt "$START_SECONDS" ] || { kube delete job "$job" --wait=false >/dev/null; fail "the step did not start in $((START_SECONDS / 60)) minutes and is removed: see the events of job $job"; }
-    sleep "$POLL_SECONDS"; waited=$((waited + POLL_SECONDS)); state=$(job_state)
-  done
-  echo "::stop-commands::$token"
-  while :; do
-    kube logs -f "job/$job" "${since[@]}" 2>&1 | redact || true
-    state=$(job_state)
-    [ "$state" = Running ] || break
-    since=(--since="$((POLL_SECONDS + 1))s"); sleep "$POLL_SECONDS"
-  done
-  printf '\n::%s::\n' "$token"
+quoted() {
+  local status=0
+  stopped=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  echo "::stop-commands::$stopped"
+  "$@" || status=$?
+  commands_on
+  return "$status"
+}
+
+follow_output() {
+  read_output follow || true
+  until read_state && [ "$state" != Running ]; do sleep "$POLL_SECONDS"; read_output follow || true; done
+  read_output rest
+}
+
+# Why a step did not start or finish: its last output does not say that.
+explain() { quoted explain_pod; }
+explain_pod() {
+  local pods object
+  echo "Why:"
+  {
+    pods=$(kube get pods -l "job-name=$job" -o json)
+    jq -r '.items[] | "  \(.metadata.name): " + ([.status.reason, .status.message,
+      (.status.conditions[]? | select(.status == "False" and .type == "PodScheduled") | .message),
+      (.status.containerStatuses[]? | .state.waiting // .state.terminated // empty
+        | "\(.reason) \(.message // "")" + if .exitCode then " exit code \(.exitCode)" else "" end)] | map(select(. != null)) | join("; "))' <<<"$pods"
+    for object in "$job" $(jq -r '.items[].metadata.name' <<<"$pods"); do
+      kube get events --field-selector "involvedObject.name=$object" -o json | jq -r '.items[-5:][] | "  \(.reason): \(.message)"'
+    done
+  } 2>&1 | redact || true
 }
 
 summary() {
   {
     echo "### $STEP on $ENVIRONMENT: $MODE — ${state%% *}"
     echo
+    [ "$MODE" = dry-run ] || [[ "$state" == Complete* ]] ||
+      echo "- **It may have written a part.** Do not apply again before you know what was written: a new dry run shows what is left."
     echo "- Service version: \`${image##*:}\`, started by $ACTOR, task $(jq -r .task "$file")"
     if [ "$MODE" = dry-run ] && [ "$(jq -r .writes "$file")" = true ] && [[ "$state" == Complete* ]]; then
       echo "- **To apply:** read the output, then run again with mode \`apply\` and code \`$code\` within $DRY_RUN_HOURS hours."
@@ -198,21 +284,39 @@ run() {
   build_plan
   check_traffic
   jobs=$(kube get jobs -l "prod-step/deployment=$name" -o json)
-  busy=$(jq -r '[.items[] | select((.status.active // 0) > 0) | .metadata.name] | join(" ")' <<<"$jobs")
+  busy=$(jq -r "[.items[] | $UNFINISHED | .metadata.name] | join(\" \")" <<<"$jobs")
   [ -z "$busy" ] || fail "another step of $name is running: $busy"
   [ "$MODE" = dry-run ] || check_dry_run
   create_job
-  follow
+  wait_for_start
+  local printed=yes
+  quoted follow_output || printed=no
+  if [[ "$state" != Complete* ]]; then
+    explain
+  elif [ "$printed" = no ] && [ "$MODE" = dry-run ]; then
+    fail "the dry run finished, but its output could not be read to the end ($(say "$(tail -1 "$work/error")")): it opens no apply, make a new one"
+  elif [ "$printed" = no ]; then
+    echo "::warning::$STEP finished on $ENVIRONMENT, but the end of its output could not be read: see the log of job $job"
+  elif [ "$MODE" = dry-run ]; then
+    kube label job "$job" prod-step/read=yes >/dev/null || fail "cannot mark the dry run as read: make a new one"
+  fi
   summary
-  [[ "$state" == Complete* ]] || fail "step $STEP failed on $ENVIRONMENT (${state#* }): see its output above"
+  [[ "$state" == Complete* ]] || fail "step $STEP failed on $ENVIRONMENT (${state#* }): see its output and the reason above"
 }
 
+# A cancelled run stops the step too: nobody would be watching it.
+cancel() {
+  job=$(job_name)
+  local found
+  found=$(kube get job "$job" --ignore-not-found -o name) || true
+  if [ -z "$found" ]; then echo "no job $job to stop"; return; fi
+  stop_job || fail "cannot stop job $job: it may still be running in $ENVIRONMENT"
+  echo "::warning::$STEP is stopped on $ENVIRONMENT; an apply may have written a part"
+}
+
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 case ${1:-} in
   run) run ;;
-  # A cancelled run stops the step too: nobody would be watching it.
-  cancel)
-    [ -n "${PROD_STEP_JOB:-}" ] || exit 0
-    [ "$(job=$PROD_STEP_JOB job_state)" != Running ] || kube delete job "$PROD_STEP_JOB" --wait=false
-    ;;
+  cancel) cancel ;;
   *) echo "usage: step.sh run | cancel" >&2; exit 2 ;;
 esac

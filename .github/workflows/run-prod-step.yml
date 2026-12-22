@@ -27,12 +27,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      # Money, Zitadel, sign-in and people's rights have no steps here: their services stay out of this list.
+      # Money, Zitadel, sign-in, people's rights and erasure have no steps here: services with such commands stay out.
       - name: Only listed services, only by hand
         id: allowed
         shell: bash
         env:
-          SERVICES: "resource-inventory-service growth-service"
+          SERVICES: "resource-inventory-service"
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           ENVIRONMENT: ${{ inputs.environment }}
@@ -80,7 +80,7 @@ jobs:
     concurrency:
       group: prod-step-${{ github.repository }}-${{ inputs.environment }}
       cancel-in-progress: false
-    timeout-minutes: 80
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,3 +93,11 @@ jobs:
           mode: ${{ inputs.mode }}
           code: ${{ inputs.code }}
           production: ${{ needs.gate.outputs.prod }}
+      - if: cancelled()
+        uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@main
+        with:
+          step: ${{ inputs.step }}
+          environment: ${{ inputs.environment }}
+          mode: ${{ inputs.mode }}
+          production: ${{ needs.gate.outputs.prod }}
+          command: cancel

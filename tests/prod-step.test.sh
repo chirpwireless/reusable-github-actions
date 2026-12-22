@@ -10,21 +10,41 @@ bad() { fail=$((fail+1)); echo "FAIL $1"; }
 mkdir -p "$T/bin" "$T/repo/deploy/steps"
 cat > "$T/bin/kubectl" <<'K'
 #!/usr/bin/env bash
-# FAKE_RESULT: Complete or Failed for new Jobs; FAKE_LOG: their output. Every call is recorded.
+# $FAKE/<what>.seq has one answer per line for each next call, the last one stays; without it everything goes well at once.
+# job: Running, Complete, Failed:<reason>, error. pods: Pending, Running, error. logs: <lines written so far>[:cut], forbidden.
 echo "$*" >> "$FAKE/calls"
 [ "$1" = -n ] || exit 9
 shift 2
+next() { local f=$FAKE/$1.seq v; [ -f "$f" ] || { echo "$2"; return; }; v=$(head -1 "$f"); [ "$(wc -l < "$f")" -le 1 ] || sed -i 1d "$f"; echo "$v"; }
+refuse() { echo "$1" >&2; exit 1; }
+tick() { local t; t=$(($(cat "$FAKE/clock") + 10)); echo "$t" > "$FAKE/clock"; date -u -d "@$t" +%FT%TZ; }
+save() { cat > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"; }
+opt() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$want" ] || { echo "$2"; return; }; shift; done; }
 case "$1 $2" in
   "get deployment") cat "$FAKE/deployment.json" 2>/dev/null || exit 1 ;;
   "get services") cat "$FAKE/services.json" ;;
-  "get jobs") cat "$FAKE/jobs.json" ;;
-  "get job") jq --arg n "$3" '.items[] | select(.metadata.name == $n)' "$FAKE/jobs.json" ;;
-  "get pods") echo '{"items":[{"status":{"phase":"Running"}}]}' ;;
-  "create -f") jq --arg r "${FAKE_RESULT:-Complete}" --arg now "$(date -u +%FT%TZ)" '.metadata.creationTimestamp = $now
-      | .status = {completionTime: $now, conditions: [{type: $r, status: "True", reason: "BackoffLimitExceeded"}]}' > "$FAKE/new.json"
-    jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json" ;;
-  "logs -f") printf '%s\n' "${FAKE_LOG:-step output}" ;;
-  "delete job") ;;
+  "get jobs") jq --arg l "$(opt -l "$@")" '($l | split(",")) as $terms | .items |= map(select((.metadata.labels // {}) as $have
+      | all($terms[]; if startswith("!") then $have[.[1:]] == null else (split("=") as [$k, $v] | $have[$k] == $v) end)))' "$FAKE/jobs.json" ;;
+  "get job")
+    [ "$(jq --arg n "$3" 'any(.items[]; .metadata.name == $n)' "$FAKE/jobs.json")" = true ] || { [[ "$*" == *--ignore-not-found* ]] && exit 0; refuse "not found"; }
+    [[ "$*" != *"-o name"* ]] || { echo "job.batch/$3"; exit; }
+    a=$(next job Complete)
+    [ "$a" != error ] || refuse "connection to the server was refused"
+    [ "$a" = Running ] || jq --arg n "$3" --arg t "${a%%:*}" --arg r "${a#*:}" --arg now "$(tick)" '(.items[] | select(.metadata.name == $n) | .status) =
+      {completionTime: $now, conditions: [{type: $t, status: "True", reason: $r}]}' "$FAKE/jobs.json" | save
+    jq --arg n "$3" '.items[] | select(.metadata.name == $n)' "$FAKE/jobs.json" ;;
+  "get pods") a=$(next pods Running); [ "$a" != error ] || refuse "connection to the server was refused"
+    jq -n --arg p "$a" '{items: [{metadata: {name: "the-pod"}, status: {phase: $p, containerStatuses: [{state: (if $p == "Pending"
+      then {waiting: {reason: "ImagePullBackOff", message: "no such image"}} else {terminated: {reason: "OOMKilled", exitCode: 137}} end)}]}}]}' ;;
+  "get events") echo '{"items":[{"reason":"BackOff","message":"token=abc back-off"}]}' ;;
+  "create -f") jq --arg now "$(tick)" '.metadata.creationTimestamp = $now | .status = {active: 1}' > "$FAKE/new.json"
+    jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" | save ;;
+  "label job") jq --arg n "$3" --arg k "${4%=*}" --arg v "${4#*=}" '(.items[] | select(.metadata.name == $n) | .metadata.labels[$k]) = $v' "$FAKE/jobs.json" | save ;;
+  "patch job") [ ! -f "$FAKE/no-patch" ] || refuse "forbidden" ;;
+  "logs "*) a=$(next logs all); [ "$a" != forbidden ] || refuse "pods/log is forbidden"
+    since=$(opt "" x); for x in "$@"; do case $x in --since-time=*) since=${x#*=} ;; esac; done
+    head -n "$([ "${a%%:*}" = all ] && echo 999999 || echo "${a%%:*}")" "$FAKE/log" | awk -v s="${since%Z}" 'substr($1, 1, 19) >= s'
+    [[ "$a" != *:cut ]] || refuse "stream reset" ;;
   *) exit 9 ;;
 esac
 K
@@ -47,12 +67,16 @@ deployment() { jq -n --arg image "$1" '{metadata: {name: "svc", generation: 2, l
   containers: [{name: "app", image: $image, envFrom: [{secretRef: {name: "svc"}}], ports: [{containerPort: 1}], livenessProbe: {x: 1},
                 resources: {limits: {memory: "256Mi"}}}, {name: "sidecar", image: "other"}]}}}}'; }
 reset() { export FAKE=$T/fake; rm -rf "$FAKE"; mkdir -p "$FAKE"; : > "$FAKE/calls"; echo '{"items":[]}' | tee "$FAKE/jobs.json" > "$FAKE/services.json"
-  deployment "ghcr.io/chirpwireless/svc:2026.1222.1-$NEW" > "$FAKE/deployment.json"; unset FAKE_RESULT FAKE_LOG; git checkout -q main; }
+  deployment "ghcr.io/chirpwireless/svc:2026.1222.1-$NEW" > "$FAKE/deployment.json"
+  echo $(($(date +%s) - 3600)) > "$FAKE/clock"; output "step output"; git checkout -q main; }
+# output <line>...: 50 lines of output a second, the fraction without its trailing zeros as containerd writes it
+output() { local i=0 f; : > "$FAKE/log"; for line in "$@"; do i=$((i+1)); f=$(printf '%02d' $((i * 2 % 100))); f=${f%0}; echo "2026-12-22T12:00:$(printf '%02d' $((i / 50))).${f:-0}Z $line" >> "$FAKE/log"; done; }
+seq_() { local n=$1; shift; printf '%s\n' "$@" > "$FAKE/$n.seq"; }
 RUN=0
 step() { RUN=$((RUN+1)); : > "$T/env"; : > "$T/summary"
   env PATH="$T/bin:$PATH" STEP="${1}" MODE="$2" CODE="${3:-}" ENVIRONMENT="${ENVIRONMENT-prod}" IS_PROD="${IS_PROD-true}" ACTOR=person \
-    RUN_ID=$RUN RUN_ATTEMPT=1 RUN_URL=https://run GITHUB_ENV="$T/env" GITHUB_STEP_SUMMARY="$T/summary" POLL_SECONDS=0 \
-    bash "$ROOT/.github/actions/prod-step/step.sh" run > "$T/log" 2>&1; }
+    RUN_ID=$RUN RUN_ATTEMPT=1 RUN_URL=https://run GITHUB_ENV="$T/env" GITHUB_STEP_SUMMARY="$T/summary" POLL_SECONDS=0 START_POLLS=4 READ_POLLS=3 \
+    bash "$ROOT/.github/actions/prod-step/step.sh" "${COMMAND-run}" > "$T/log" 2>&1; }
 created() { grep -c '^-n [a-z-]* create' "$FAKE/calls"; }
 code() { grep -oE 'code `[0-9a-f]{8}`' "$T/summary" | tr -d '`' | cut -d' ' -f2; }
 passes() { local n=$1 before; shift; before=$(created); if step "$@" && [ "$(created)" -eq $((before + 1)) ]; then ok "$n"; else bad "$n"; cat "$T/log"; fi; }
@@ -69,15 +93,16 @@ is "secrets stay references" "$(job '.spec.template.spec.containers[0].envFrom[0
 is "the pod is never ready" "$(job '.spec.template.spec.readinessGates[0].conditionType')" prod-step/receives-no-traffic
 is "network policies still choose it" "$(job '.spec.template.metadata.labels.app')" svc
 is "memory of the step" "$(job '.spec.template.spec.containers[0].resources.limits.memory')" 1Gi
-is "no retries, a deadline" "$(job '.spec|"\(.backoffLimit) \(.activeDeadlineSeconds)"')" "0 300"
+is "no retries, a deadline after the start, kept a week" "$(job '.spec|"\(.backoffLimit) \(.activeDeadlineSeconds) \(.ttlSecondsAfterFinished) \(.template.spec.restartPolicy)"')" "0 320 604800 Never"
 is "who and from where" "$(job '.metadata.annotations|"\(.["prod-step/actor"]) \(.["prod-step/run"]) \(.["prod-step/task"])"')" "person https://run CHIRP-1"
+is "the exact file" "$(job '.metadata.annotations["prod-step/file-sha256"]')" "$(sha256sum < deploy/steps/bind.json)"
 C=$(code)
 refuses "apply without the code" "code is not the one" bind apply
 refuses "apply with another code" "code is not the one" bind apply 00000000
 passes "apply after the dry run" bind apply "$C"
 is "apply adds only --apply" "$(job '.spec.template.spec.containers[0].args|join(" ")')" "--report /dev/stdout --apply"
 refuses "a second apply on the same dry run" "needs its own dry run" bind apply "$C"
-sleep 1; passes "a new dry run" bind dry-run; passes "and its apply" bind apply "$C"
+passes "a new dry run" bind dry-run; passes "and its apply" bind apply "$C"
 
 reset; passes "dry run before a deploy" bind dry-run; C=$(code)
 git commit -q --allow-empty -m later; git update-ref refs/remotes/origin/main HEAD
@@ -87,12 +112,12 @@ reset; passes "dry run before a settings change" bind dry-run; C=$(code)
 jq '.spec.template.spec.containers[0].env = [{name: "X", value: "1"}]' "$FAKE/deployment.json" > "$FAKE/d" && mv "$FAKE/d" "$FAKE/deployment.json"
 refuses "apply after the settings changed" "code is not the one" bind apply "$C"
 reset; passes "dry run a day ago" bind dry-run; C=$(code)
-jq '.items[0].status.completionTime = (now - 86500 | todate)' "$FAKE/jobs.json" > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"
+jq '.items[0].status.completionTime = (now - 86500 | floor | todate)' "$FAKE/jobs.json" > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"
 refuses "apply on a dry run older than a day" "needs its own dry run" bind apply "$C"
-reset; export FAKE_RESULT=Failed
+reset; seq_ job Failed:BackoffLimitExceeded
 step bind dry-run && bad "a failed dry run is green" || ok "a failed dry run is red"
 is "a failed dry run gives no code" "$(code)" ""
-C=$(job '.metadata.labels["prod-step/plan"]' | cut -c1-8); unset FAKE_RESULT
+C=$(job '.metadata.labels["prod-step/plan"]' | cut -c1-8); rm "$FAKE/job.seq"
 refuses "apply after a failed dry run" "needs its own dry run" bind apply "$C"
 reset; passes "dry run on prod" bind dry-run; C=$(code)
 ENVIRONMENT=dev IS_PROD=false refuses "a prod code on dev" "code is not the one" bind apply "$C"
@@ -106,29 +131,65 @@ ENVIRONMENT=kiloiot-prod refuses "an environment the step does not name" "not me
 ENVIRONMENT=kube-system refuses "an unknown environment" "unknown environment" bind dry-run
 
 reset; deployment "ghcr.io/chirpwireless/svc:2026.1.1-$OLD" > "$FAKE/deployment.json"
-refuses "a service without the step yet" "deploy the service first" bind dry-run
+refuses "a service without the step yet" "is not the one on this branch" bind dry-run
+deployment "ghcr.io/chirpwireless/svc:2026.1.1-1234567" > "$FAKE/deployment.json"; refuses "an image of an unknown commit" "not in this repository" bind dry-run
 deployment "docker.io/evil:1" > "$FAKE/deployment.json"; refuses "a foreign image" "cannot tell the commit" bind dry-run
 rm "$FAKE/deployment.json"; refuses "no deployment" "cannot read deployment" bind dry-run
 reset; echo '{"items":[{"metadata":{"name":"headless"},"spec":{"publishNotReadyAddresses":true,"selector":{"app":"svc"}}}]}' > "$FAKE/services.json"
 refuses "a service that sends traffic to pods not ready" "headless" bind dry-run
-reset; echo '{"items":[{"metadata":{"name":"step-x","labels":{"prod-step/name":"x"}},"status":{"active":1}}]}' > "$FAKE/jobs.json"
+reset; echo '{"items":[{"metadata":{"name":"step-x","labels":{"prod-step/name":"x","prod-step/deployment":"svc"}},"status":{}}]}' > "$FAKE/jobs.json"
 refuses "a step while another runs" "another step of svc is running: step-x" bind dry-run
 
 change() { jq "$1" "$FAKE/deployment.json" > "$FAKE/d" && mv "$FAKE/d" "$FAKE/deployment.json"; }
 reset; change '.metadata.generation = 3'; refuses "a deploy that has just started" "is being deployed" bind dry-run
 reset; change '.status.updatedReplicas = 0'; refuses "a deploy in the middle" "is being deployed" bind dry-run
+reset; change '.status.availableReplicas = 0'; refuses "a service that is not healthy" "is not healthy" bind dry-run
+reset; change '.spec.replicas = 0'; refuses "a stopped service" "is stopped in prod" bind dry-run
 reset; change '.status.replicas = 2'; refuses "old pods not gone yet" "is being deployed" bind dry-run
-reset; echo '{"items":[{"metadata":{"name":"svc-migrate","labels":{}},"status":{"active":1}}]}' > "$FAKE/migrating.json"
-sed -i 's|  "get jobs") |  "get jobs") [[ "$*" != *app.kubernetes.io/instance* \|\| ! -f "$FAKE/migrating.json" ]] \|\| { cat "$FAKE/migrating.json"; exit; }; |' "$T/bin/kubectl"
-refuses "migrations of a deploy" "its job runs: svc-migrate" bind dry-run
+reset; echo '{"items":[{"metadata":{"name":"svc-migrate","labels":{"app.kubernetes.io/instance":"svc"}},"status":{"failed":2}},{"metadata":{"name":"done","labels":{"app.kubernetes.io/instance":"svc"}},"status":{"conditions":[{"type":"Complete","status":"True"}]}}]}' > "$FAKE/jobs.json"
+refuses "migrations of a deploy, between two tries" "its job runs: svc-migrate$" bind dry-run
 reset; passes "dry run before the description changed" bind dry-run; C=$(code)
 git checkout -q -B edit main; jq '.description = "Another description"' deploy/steps/bind.json > x && mv x deploy/steps/bind.json; git commit -qam text
 change ".spec.template.spec.containers[0].image = \"ghcr.io/chirpwireless/svc:2026.1.1-$(git rev-parse --short=7 HEAD)\""; git update-ref refs/remotes/origin/main HEAD
 refuses "apply after any change of the file" "code is not the one" bind apply "$C"; git checkout -q main; git update-ref refs/remotes/origin/main main
+reset; passes "a dry run read" bind dry-run
+change '.spec.template.metadata.annotations = {"checksum/config": "2"}'; seq_ logs forbidden; step bind dry-run; C=$(job '.metadata.labels["prod-step/plan"]' | cut -c1-8); rm "$FAKE/logs.seq"
+refuses "the dry run of other settings does not count" "needs its own dry run" bind apply "$C"
 
-reset; export FAKE_LOG='bound=12 id=8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60 anna.b@example.co.uk +49 170 1234567 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOjF9.abc_d-e postgres://svc:pa55@db:5432/x token=abc123 {"password":"p w"} Bearer abcdefgh1234 2026-12-22T12:00:00Z'
+reset; output 'bound=12 id=8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60 anna.b@example.co.uk +49 170 1234567 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOjF9.abc_d-e postgres://svc:pa55@db:5432/x token=abc123 {"password":"p w"} Bearer abcdefgh1234 2026-12-22T12:00:00Z'
 passes "output with people's data" bind dry-run
-is "it is cut, counters and ids stay" "$(grep '^bound=' "$T/log")" 'bound=12 id=8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60 [email] [phone] [token] postgres://[credentials]@db:5432/x token=[hidden] {"password":"[hidden] w"} Bearer [token] 2026-12-22T12:00:00Z'
+is "it is cut, counters and ids stay" "$(grep '^bound=' "$T/log")" 'bound=12 id=8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60 [email] [phone] [token] postgres://[credentials]@db:5432/x token=[hidden] {"password":"[hidden]"} Bearer [token] 2026-12-22T12:00:00Z'
+
+hides() { reset; output "$2"; step bind dry-run; is "hides: $1" "$(sed -n '/^::stop-commands/,$p' "$T/log" | sed -n 2p)" "$3"; }
+hides "escaped JSON" 'body={\"password\":\"hunter2\",\"n\":5}' 'body={\"password\":\"[hidden]\",\"n\":5}'
+hides "LoRaWAN keys" 'AppKey=8D7F0102030405060708090A0B0C0D0E nwkKey: 8D7F01020304 app_s_key=1' 'AppKey=[hidden] nwkKey: [hidden] app_s_key=[hidden]'
+hides "a password with @ and /" 'postgres://svc:p@ss/x@db:5432/n' 'postgres://[credentials]@db:5432/n'
+hides "an authorization header" 'Authorization: ApiKey 0123456789abcdef0123' 'Authorization: [hidden]'
+hides "keys of AWS" 'id AKIAIOSFODNN7EXAMPLE' 'id [key]'
+hides "counters and ids alone" 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id' 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id'
+
+lines() { sed -n '/^::stop-commands/,/^::[0-9a-f]\{32\}::$/p' "$T/log" | grep -E '^l[0-9]+$' | xargs; }
+ten=(l1 l2 l3 l4 l5 l6 l7 l8 l9 l10)
+reset; output "${ten[@]}"; seq_ job Running Running Running Complete; seq_ logs 3:cut 3:cut 7 all; passes "a broken log stream" bind dry-run
+is "every line once" "$(lines)" "${ten[*]}"
+reset; output "${ten[@]}"; seq_ job Running error error Running error Complete; seq_ pods error Pending error Running; seq_ logs 5:cut all; passes "short failures of the API" bind dry-run
+is "every line once again" "$(lines)" "${ten[*]}"
+reset; seq_ job Running error; step bind dry-run && bad "the API is gone: passed" || { grep -q '^::error::.*may still be running as job step-bind-dry-' "$T/log" && ok "the API is gone: the result is called unknown" || { bad "the API is gone"; cat "$T/log"; }; }
+is "no code when the result is unknown" "$(code)" ""
+reset; seq_ job Running Running error; seq_ logs 1:cut; step bind dry-run
+[ "$(grep -nE '^::[0-9a-f]{32}::$' "$T/log" | head -1 | cut -d: -f1)" -lt "$(grep -n '^::error::' "$T/log" | cut -d: -f1)" ] && ok "an error in the middle of the output is an error for GitHub" || { bad "the error is hidden"; cat "$T/log"; }
+reset; seq_ logs forbidden; step bind dry-run && bad "unread output: green" || ok "a dry run without readable output is red"
+is "and gives no code" "$(code)" ""; C=$(job '.metadata.labels["prod-step/plan"]' | cut -c1-8); rm "$FAKE/logs.seq"
+refuses "apply after a dry run nobody read" "needs its own dry run" bind apply "$C"
+reset; passes "dry run" bind dry-run; C=$(code); seq_ logs forbidden; passes "an apply without readable output is what it is: done" bind apply "$C"
+grep -q '^::warning::.*output could not be read' "$T/log" && ok "with a warning" || bad "without a warning"
+
+reset; seq_ job Running; seq_ pods Pending; step bind dry-run && bad "no start: passed" || ok "a step that does not start is red"
+grep -q 'ImagePullBackOff no such image' "$T/log" && grep -q 'BackOff: token=\[hidden\] back-off' "$T/log" && ok "it says why" || { bad "it does not say why"; cat "$T/log"; }
+grep -q 'patch job step-bind-dry-.*activeDeadlineSeconds":1' "$FAKE/calls" && ok "and is stopped" || bad "it is not stopped"
+reset; passes "dry run" bind dry-run; C=$(code); seq_ job Running Failed:DeadlineExceeded; step bind apply "$C" && bad "a failed apply is green" || ok "a failed apply is red"
+grep -q 'OOMKilled *exit code 137' "$T/log" && grep -q 'may have written a part' "$T/summary" && ok "it says why and that a part may be written" || { bad "a failed apply"; cat "$T/log" "$T/summary"; }
+rm "$FAKE/job.seq"; refuses "a second try after a failed apply" "needs its own dry run" bind apply "$C"
 
 reset; git checkout -q -b side; jq '.args = ["--all"]' deploy/steps/bind.json > x && mv x deploy/steps/bind.json; git commit -qam side
 refuses "a branch on prod" "only from main" bind dry-run
@@ -141,10 +202,12 @@ git update-ref refs/remotes/origin/main main
 edit() { reset; git checkout -q -B edit main; jq "$2" deploy/steps/bind.json > x && mv x deploy/steps/bind.json; git commit -qam edit
   deployment "ghcr.io/chirpwireless/svc:2026.1.1-$(git rev-parse --short=7 HEAD)" > "$FAKE/deployment.json"
   ENVIRONMENT=dev IS_PROD=false refuses "$1" "$3" bind dry-run; }
-edit "--apply in the arguments" '.args += ["--apply"]' "names a flag that writes"
-edit "-apply=true in the command" '.command += ["-apply=true"]' "names a flag that writes"
-edit "another flag that writes" '.args += ["--delete"]' "names a flag that writes"
-edit "a dry run switched off" '.args += ["--dry-run=false"]' "names a flag that writes"
+edit "--apply in the arguments" '.args += ["--apply"]' "names a flag or a command"
+edit "-apply=true in the command" '.command += ["-apply=true"]' "names a flag or a command"
+edit "another flag that writes" '.args += ["--delete"]' "names a flag or a command"
+edit "a dry run switched off" '.args += ["--dry-run=false"]' "names a flag or a command"
+edit "a command that writes" '.args = ["apply"]' "names a flag or a command"
+edit "a confirmation" '.args += ["--confirm", "CHIRP-1"]' "names a flag or a command"
 edit "a shell" '.command = ["/bin/sh", "-c", "x"]' "starts a shell"
 edit "env as a wrapper" '.command = ["/usr/bin/env", "sh"]' "starts a shell"
 edit "a command without a path" '.command = ["svc"]' "full path"
@@ -158,14 +221,18 @@ edit "a container that is not there" '.container = "nope"' "no container nope"
 reset; git checkout -q -B edit main; echo '{' > deploy/steps/bind.json; git commit -qam broken
 ENVIRONMENT=dev IS_PROD=false refuses "broken JSON" "not valid JSON" bind dry-run
 
-reset; export FAKE_LOG='::error::from the service'; passes "output with a workflow command" bind dry-run
+reset; output '::error::from the service'; passes "output with a workflow command" bind dry-run
 stop=$(grep -n '^::stop-commands::[0-9a-f]\{32\}$' "$T/log" | cut -d: -f1); line=$(grep -n '^::error::from the service' "$T/log" | cut -d: -f1)
 resume=$(grep -nE '^::[0-9a-f]{32}::$' "$T/log" | cut -d: -f1)
 [ "${stop:-9}" -lt "${line:-0}" ] && [ "$line" -lt "${resume:-0}" ] && ok "the runner does not obey the output" || bad "the runner obeys the output"
 
-reset; jq -n '{items:[{metadata:{name:"step-a"},status:{active:1}},{metadata:{name:"step-b"},status:{conditions:[{type:"Complete",status:"True"}]}}]}' > "$FAKE/jobs.json"
-for j in step-a step-b ""; do PATH="$T/bin:$PATH" ENVIRONMENT=prod PROD_STEP_JOB=$j bash "$ROOT/.github/actions/prod-step/step.sh" cancel > /dev/null; done
-is "a cancelled run removes only a running step" "$(grep -o 'delete job [a-z-]*' "$FAKE/calls" | xargs)" "delete job step-a"
+reset; passes "dry run" bind dry-run; C=$(code); before=$RUN; seq_ job Running error; step bind apply "$C"
+RUN=$before; rm "$FAKE/job.seq"; : > "$FAKE/calls"; COMMAND=cancel step bind apply "$C" && ok "a cancelled run" || { bad "cancel"; cat "$T/log"; }
+grep -q "patch job step-bind-apply-$RUN-1 " "$FAKE/calls" && ! grep -q delete "$FAKE/calls" && ok "stops its own step and keeps the Job" || { bad "cancel does something else"; cat "$FAKE/calls"; }
+jq '.items[-1].status = {completionTime: "2026-01-01T00:00:00Z", conditions: [{type: "Failed", status: "True"}]}' "$FAKE/jobs.json" > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"
+refuses "apply again after a cancelled apply" "needs its own dry run" bind apply "$C"
+RUN=900; COMMAND=cancel step bind dry-run && ok "a run cancelled before its step has nothing to stop" || bad "cancel without a Job"
+reset; passes "dry run" bind dry-run; RUN=$((RUN-1)); touch "$FAKE/no-patch"; COMMAND=cancel step bind dry-run && bad "a cancel that did not stop: green" || ok "a cancel that did not stop is red"
 
 cd "$ROOT"
 python3 - <<'P' > "$T/allowed.sh"
@@ -179,8 +246,9 @@ allowed() { local want=$1 n=$2; shift 2; env -i PATH=/usr/bin:/bin REPO=chirpwir
 allowed yes "a listed service"
 allowed no "subscription" REPO=chirpwireless/subscription
 allowed no "a longer name" REPO=chirpwireless/resource-inventory-service-x
-allowed no "a part of a name" REPO=chirpwireless/growth
-allowed no "another organisation" REPO=evil/growth-service
+allowed no "a part of a name" REPO=chirpwireless/resource
+allowed no "another organisation" REPO=evil/resource-inventory-service
+allowed no "growth-service, it can erase accounts" REPO=chirpwireless/growth-service
 allowed no "a merge" EVENT=push
 allowed no "a schedule" EVENT=schedule
 allowed no "fleet" ENVIRONMENT=fleet-prod
@@ -190,8 +258,12 @@ j = yaml.safe_load(open(".github/workflows/run-prod-step.yml"))["jobs"]
 s = j["step"]
 assert set(s["needs"]) == {"allowed", "gate"} and "deployers" in s["if"] and "triggering_actor" in s["if"]
 assert s["environment"]["name"] == "${{ inputs.environment }}-steps" and s["concurrency"]["cancel-in-progress"] is False
-d = yaml.safe_load(open(".github/workflows/deploy-helmfile.yml"))["jobs"]["deploy"]["concurrency"]
-assert "format('deploy-prod-{0}-{1}', github.repository, inputs.environment)" in d["group"] and d["cancel-in-progress"] is False
+for f in ("deploy-helmfile", "deploy-k8s"):
+    d = yaml.safe_load(open(f".github/workflows/{f}.yml"))["jobs"]["deploy"]["concurrency"]
+    assert "'true' && format('deploy-prod-{0}-{1}', github.repository, inputs.environment)" in d["group"] and d["cancel-in-progress"] is False
+run, cancel = s["steps"][1], s["steps"][2]
+assert cancel["if"] == "cancelled()" and cancel["with"]["command"] == "cancel" and "command" not in run["with"]
+assert all(cancel["with"][k] == run["with"][k] for k in ("step", "environment", "mode"))
 assert s["permissions"] == {"contents": "read"} and j["gate"]["with"]["version"] == "${{ github.sha }}"
 P
 

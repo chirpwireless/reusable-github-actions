@@ -17,6 +17,9 @@ inputs:
   production:
     description: 'true on prod: only the current main may run'
     required: true
+  command:
+    description: 'run, or cancel to stop the step of this run'
+    default: run
 
 runs:
   using: 'composite'
@@ -31,10 +34,6 @@ runs:
         ACTOR: ${{ github.triggering_actor }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
+        COMMAND: ${{ inputs.command }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      run: '"$GITHUB_ACTION_PATH/step.sh" run'
-    - if: cancelled()
-      shell: bash
-      env:
-        ENVIRONMENT: ${{ inputs.environment }}
-      run: '"$GITHUB_ACTION_PATH/step.sh" cancel'
+      run: '"$GITHUB_ACTION_PATH/step.sh" "$COMMAND"'
