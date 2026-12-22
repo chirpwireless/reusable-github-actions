@@ -1,0 +1,103 @@
+name: Run a prod step
+
+# One-off steps and checks of a service, started by hand from main. README, "Prod steps", has the rules.
+on:
+  workflow_call:
+    inputs:
+      step:
+        description: "Name of the file in deploy/steps, without .json"
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      mode:
+        description: "dry-run or apply"
+        required: true
+        type: string
+      code:
+        description: "The code printed by the dry run; only for apply"
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  allowed:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # Money, Zitadel, sign-in, people's rights and erasure have no steps here: services with such commands stay out.
+      - name: Only listed services, only by hand
+        id: allowed
+        shell: bash
+        env:
+          SERVICES: "resource-inventory-service"
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$(printf '%s' "$1" | tr -d '\r\n')"; exit 1; }
+          [ "$EVENT" = workflow_dispatch ] || fail "prod steps start only by hand (workflow_dispatch), not from $EVENT"
+          case " prod kiloiot-prod dev kiloiot-dev " in *" $ENVIRONMENT "*) ;; *) fail "unknown environment: $ENVIRONMENT" ;; esac
+          for service in $SERVICES; do [ "$REPO" != "chirpwireless/$service" ] || exit 0; done
+          fail "$REPO is not in the list of services with prod steps"
+
+  gate:
+    needs: allowed
+    uses: chirpwireless/reusable-github-actions/.github/workflows/prod-deploy-gate.yml@main
+    permissions:
+      contents: read
+    with:
+      environment: ${{ inputs.environment }}
+      version: ${{ github.sha }}
+
+  starter:
+    # Turns a refused starter into a red run; a re-run of the step job alone is refused by its own condition instead.
+    needs: gate
+    if: ${{ needs.gate.outputs.prod == 'true' && !contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          echo "::error::$ACTOR may not start a prod step"
+          exit 1
+
+  step:
+    name: "${{ inputs.step }}: ${{ inputs.mode }} on ${{ inputs.environment }}"
+    needs: [allowed, gate]
+    if: ${{ needs.gate.outputs.prod != 'true' || contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) }}
+    runs-on:
+      group: ${{ needs.gate.outputs.prod == 'true' && 'hetzner-k3s-prod' || 'hetzner-k3s-dev' }}
+    permissions:
+      contents: read
+    # The journal. Not the deploy environments: a Deployment there means that the service is rolled out.
+    environment:
+      name: ${{ inputs.environment }}-steps
+    concurrency:
+      group: prod-step-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@main
+        with:
+          step: ${{ inputs.step }}
+          environment: ${{ inputs.environment }}
+          mode: ${{ inputs.mode }}
+          code: ${{ inputs.code }}
+          production: ${{ needs.gate.outputs.prod }}
+      - if: cancelled()
+        uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@main
+        with:
+          step: ${{ inputs.step }}
+          environment: ${{ inputs.environment }}
+          mode: ${{ inputs.mode }}
+          production: ${{ needs.gate.outputs.prod }}
+          command: cancel

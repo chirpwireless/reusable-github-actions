@@ -1,0 +1,39 @@
+name: 'Prod step'
+description: 'Runs a reviewed one-off step of a service (deploy/steps/<name>.json) as a Job copied from its running Deployment'
+
+inputs:
+  step:
+    description: 'Name of the file in deploy/steps, without .json'
+    required: true
+  environment:
+    description: 'Namespace the service runs in'
+    required: true
+  mode:
+    description: 'dry-run or apply'
+    required: true
+  code:
+    description: 'The code a successful dry run printed; only for apply'
+    default: ''
+  production:
+    description: 'true on prod: only the current main may run'
+    required: true
+  command:
+    description: 'run, or cancel to stop the step of this run'
+    default: run
+
+runs:
+  using: 'composite'
+  steps:
+    - shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        MODE: ${{ inputs.mode }}
+        CODE: ${{ inputs.code }}
+        IS_PROD: ${{ inputs.production }}
+        ACTOR: ${{ github.triggering_actor }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        COMMAND: ${{ inputs.command }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: '"$GITHUB_ACTION_PATH/step.sh" "$COMMAND"'
