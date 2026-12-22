@@ -8,7 +8,8 @@ DRY_RUN_HOURS=24
 KEEP_SECONDS=$((7 * 24 * 3600))
 POLL_SECONDS=${POLL_SECONDS:-5}
 START_POLLS=${START_POLLS:-120} # 10 minutes for the pod to start
-READ_POLLS=${READ_POLLS:-60}    # 5 minutes without the Kubernetes API
+READ_POLLS=${READ_POLLS:-60}
+READ_SECONDS=300 # without the Kubernetes API
 
 say() { printf '%s' "$1" | tr -d '\r\n'; }
 # Workflow commands are off while the output of the step is printed: they come back before an error.
@@ -152,20 +153,29 @@ create_job() {
 }
 
 # Ends the step and keeps its Job: the record that the dry run was used.
-stop_job() { kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' >/dev/null; }
+stop_job() {
+  local tries=0
+  until kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' --request-timeout=10s >/dev/null 2>"$work/error"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 12 ] || return 1
+    # The Job may be on its way when the run is cancelled right after its start.
+    [ "$tries" -lt 3 ] || ! grep -q NotFound "$work/error" || return 2
+    sleep "$POLL_SECONDS"
+  done
+}
 
 # A step on prod outlives a restart of the Kubernetes API: read again before giving up on it.
 read_kube() {
-  local out tries=0
-  until out=$(kube get "$@" -o json 2>"$work/error"); do
+  local out tries=0 until=$((SECONDS + READ_SECONDS))
+  until out=$(kube get "$@" -o json --request-timeout=20s 2>"$work/error"); do
     tries=$((tries + 1))
-    [ "$tries" -lt "$READ_POLLS" ] || return 1
+    [ "$tries" -lt "$READ_POLLS" ] && [ "$SECONDS" -lt "$until" ] || return 1
     sleep "$POLL_SECONDS"
   done
   printf '%s' "$out"
 }
 
-lost() { fail "the Kubernetes API does not answer ($(tail -1 "$work/error")): $STEP may still be running as job $job, its result is unknown. Do not start it again before you have checked that job"; }
+lost() { fail "the Kubernetes API does not answer ($(tail -1 "$work/error")): $STEP may still be running as job $job, its result is unknown. Start a new dry run later: it is refused while that job runs, and then shows what is left"; }
 
 read_state() {
   local found
@@ -176,40 +186,40 @@ read_state() {
 
 # GitHub keeps the output and every reader of the repository sees it. A net, not a permission to print people's data.
 redact() {
-  local key='(pass(word|wd)?|secret|token|authorization|credentials?|(api|app|apps|nwk|nwks|private|access|secret)[_-]?(s[_-]?)?key)[a-z0-9_-]*'
-  sed -uE -e 's#(://)[^[:space:]"]*@#\1[credentials]@#g' \
+  local key='(pass(word|wd)?|secret|token|authorization|credentials?|(api|app|apps|nwk|nwks|private|access|secret)[_-]?(s[_-]?)?key)[a-z0-9_-]{0,40}'
+  LC_ALL=C sed -uE -e 's#(://)[^[:space:]"]*@#\1[credentials]@#g' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[token]/g' -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]{8,}/\1 [token]/g' \
-    -e "s/($key"'\\?"[[:space:]]*:[[:space:]]*\\?")[^"\\]*/\1[hidden]/Ig' \
+    -e "s/($key"'\\+"[[:space:]]*:[[:space:]]*\\+")[^"\\]*/\1[hidden]/Ig' \
+    -e "s/($key"'"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)*/\1[hidden]/Ig' \
+    -e "s/($key'[[:space:]]*:[[:space:]]*')[^']*/\\1[hidden]/Ig" \
     -e "s/($key"'[[:space:]]*[=:][[:space:]]*"?)[^",[:space:]]+( +[A-Za-z0-9._~+\/=-]{16,})?/\1[hidden]/Ig' \
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/[email]/g' -e 's/\+[0-9][0-9 ()-]{6,}[0-9]/[phone]/g' \
     -e 's/(AKIA|ASIA)[A-Z0-9]{16}/[key]/g' -e 's/[A-Za-z0-9+\/]{60,}={0,2}/[long value]/g'
 }
 
-# Passes the lines written after $seen, without their timestamps: a stream opened again repeats what was printed.
-new_lines() {
-  local LC_ALL=C line stamp key last=$seen
-  while IFS= read -r line || [ -n "$line" ]; do
-    stamp=${line%% *}
-    [[ "$stamp" =~ ^[0-9T:-]{19}(\.[0-9]+)?Z$ ]] || continue
-    key=${stamp%Z}
-    [[ "$key" > "$seen" ]] || continue
-    last=$key
-    line=${line#"$stamp"}; printf '%s\n' "${line# }"
-  done
-  printf '%s' "$last" >"$work/seen"
+# Every line the step wrote has a timestamp. The node answers "no such log" in plain text and with success, so a line
+# without one is not from the step and means that the output is not whole.
+STAMP='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})( |$)'
+show() { sed -uE -e "s/$STAMP//" -e t -e 's/^/[not from the step] /' | redact; }
+
+# What the person sees while the step runs. It may break off: print_output has the last word.
+stream_output() {
+  timeout "$(($(jq .deadline <<<"$plan") + START_POLLS * 5 + 60))" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" "$@" 2>"$work/error" | tee -a "$work/live" | show || true
 }
 
-# follow | rest: the stream while the step runs, or what is left when it has ended. Fails when the output could not be read.
-read_output() {
-  local options=(--timestamps) status
-  [ "$1" = rest ] || options+=(-f)
-  seen=$(cat "$work/seen" 2>/dev/null || true)
-  [ -z "$seen" ] || options+=(--since-time="${seen%.*}Z")
-  set +e
-  kube logs "job/$job" "${options[@]}" 2>"$work/error" | new_lines | redact
-  status=${PIPESTATUS[0]}
-  set -e
-  return "$status"
+# After the end of the step: the whole log, read once. Printed again only when the stream was not exactly that.
+print_output() {
+  local tries=0
+  until kube logs --timestamps "job/$job" --request-timeout=120s >"$work/full" 2>"$work/error"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || return 1
+    sleep "$POLL_SECONDS"
+  done
+  if ! cmp -s "$work/live" "$work/full"; then
+    echo; echo "The live output above broke off. The whole output:"
+    show <"$work/full"
+  fi
+  if LC_ALL=C grep -qvE "$STAMP" "$work/full"; then echo "the node could not read the log" >"$work/error"; return 1; fi
 }
 
 wait_for_start() {
@@ -220,7 +230,11 @@ wait_for_start() {
     pods=$(read_kube pods -l "job-name=$job") || lost
     [ "$(jq -r '.items[0].status.phase // "Pending"' <<<"$pods")" = Pending ] || return 0
     polls=$((polls + 1))
-    if [ "$polls" -ge "$START_POLLS" ]; then explain; stop_job; fail "the step did not start in 10 minutes and is stopped: the reason is above"; fi
+    if [ "$polls" -ge "$START_POLLS" ]; then
+      explain
+      stop_job || fail "the step did not start in 10 minutes and job $job could not be stopped: it may still start, check it before anything else"
+      fail "the step did not start in 10 minutes and is stopped: the reason is above"
+    fi
     sleep "$POLL_SECONDS"
   done
 }
@@ -236,9 +250,10 @@ quoted() {
 }
 
 follow_output() {
-  read_output follow || true
-  until read_state && [ "$state" != Running ]; do sleep "$POLL_SECONDS"; read_output follow || true; done
-  read_output rest
+  : >"$work/live"
+  stream_output
+  until read_state && [ "$state" != Running ]; do sleep "$POLL_SECONDS"; stream_output --tail=0; done
+  print_output
 }
 
 # Why a step did not start or finish: its last output does not say that.
@@ -306,12 +321,15 @@ run() {
 
 # A cancelled run stops the step too: nobody would be watching it.
 cancel() {
+  local status=0
+  check_inputs
   job=$(job_name)
-  local found
-  found=$(kube get job "$job" --ignore-not-found -o name) || true
-  if [ -z "$found" ]; then echo "no job $job to stop"; return; fi
-  stop_job || fail "cannot stop job $job: it may still be running in $ENVIRONMENT"
-  echo "::warning::$STEP is stopped on $ENVIRONMENT; an apply may have written a part"
+  stop_job || status=$?
+  case $status in
+    0) echo "::warning::job $job is told to stop on $ENVIRONMENT; an apply that was running may have written a part" ;;
+    2) echo "no job $job: the run was cancelled before the step" ;;
+    *) fail "cannot stop job $job ($(tail -1 "$work/error")): it may still be running in $ENVIRONMENT, up to its time limit" ;;
+  esac
 }
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

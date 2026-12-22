@@ -11,7 +11,7 @@ mkdir -p "$T/bin" "$T/repo/deploy/steps"
 cat > "$T/bin/kubectl" <<'K'
 #!/usr/bin/env bash
 # $FAKE/<what>.seq has one answer per line for each next call, the last one stays; without it everything goes well at once.
-# job: Running, Complete, Failed:<reason>, error. pods: Pending, Running, error. logs: <lines written so far>[:cut], forbidden.
+# job: Running, Complete, Failed:<reason>, error. pods: Pending, Running, error. logs: <lines written so far>[:cut|:node], forbidden.
 echo "$*" >> "$FAKE/calls"
 [ "$1" = -n ] || exit 9
 shift 2
@@ -40,10 +40,12 @@ case "$1 $2" in
   "create -f") jq --arg now "$(tick)" '.metadata.creationTimestamp = $now | .status = {active: 1}' > "$FAKE/new.json"
     jq --slurpfile n "$FAKE/new.json" '.items += $n' "$FAKE/jobs.json" | save ;;
   "label job") jq --arg n "$3" --arg k "${4%=*}" --arg v "${4#*=}" '(.items[] | select(.metadata.name == $n) | .metadata.labels[$k]) = $v' "$FAKE/jobs.json" | save ;;
-  "patch job") [ ! -f "$FAKE/no-patch" ] || refuse "forbidden" ;;
+  "patch job") a=$(next patch ok); [ "$a" != error ] || refuse "connection to the server was refused"
+    [ "$(jq --arg n "$3" 'any(.items[]; .metadata.name == $n)' "$FAKE/jobs.json")" = true ] || refuse 'Error from server (NotFound): jobs.batch "x" not found' ;;
   "logs "*) a=$(next logs all); [ "$a" != forbidden ] || refuse "pods/log is forbidden"
-    since=$(opt "" x); for x in "$@"; do case $x in --since-time=*) since=${x#*=} ;; esac; done
-    head -n "$([ "${a%%:*}" = all ] && echo 999999 || echo "${a%%:*}")" "$FAKE/log" | awk -v s="${since%Z}" 'substr($1, 1, 19) >= s'
+    [[ "$*" != *--tail=0* ]] || exit 0
+    head -n "$([ "${a%%:*}" = all ] && echo 999999 || echo "${a%%:*}")" "$FAKE/log"
+    [[ "$a" != *:node ]] || echo "unable to retrieve container logs for containerd://1"
     [[ "$a" != *:cut ]] || refuse "stream reset" ;;
   *) exit 9 ;;
 esac
@@ -163,17 +165,28 @@ is "it is cut, counters and ids stay" "$(grep '^bound=' "$T/log")" 'bound=12 id=
 hides() { reset; output "$2"; step bind dry-run; is "hides: $1" "$(sed -n '/^::stop-commands/,$p' "$T/log" | sed -n 2p)" "$3"; }
 hides "escaped JSON" 'body={\"password\":\"hunter2\",\"n\":5}' 'body={\"password\":\"[hidden]\",\"n\":5}'
 hides "LoRaWAN keys" 'AppKey=8D7F0102030405060708090A0B0C0D0E nwkKey: 8D7F01020304 app_s_key=1' 'AppKey=[hidden] nwkKey: [hidden] app_s_key=[hidden]'
+hides "a quote inside a password" '{"password":"ab\"cdSECRET","n":5}' '{"password":"[hidden]","n":5}'
+hides "single quotes" "{'password': 'x y', 'n': 5}" "{'password': '[hidden]', 'n': 5}"
+hides "twice escaped JSON" 'x={\\\"secret\\\":\\\"SECRET\\\"}' 'x={\\\"secret\\\":\\\"[hidden]\\\"}'
+hides "a broken byte" $'password=abc\xffdefSECRET n=5' 'password=[hidden] n=5'
 hides "a password with @ and /" 'postgres://svc:p@ss/x@db:5432/n' 'postgres://[credentials]@db:5432/n'
 hides "an authorization header" 'Authorization: ApiKey 0123456789abcdef0123' 'Authorization: [hidden]'
 hides "keys of AWS" 'id AKIAIOSFODNN7EXAMPLE' 'id [key]'
 hides "counters and ids alone" 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id' 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id'
 
-lines() { sed -n '/^::stop-commands/,/^::[0-9a-f]\{32\}::$/p' "$T/log" | grep -E '^l[0-9]+$' | xargs; }
+lines() { sed -n '/^::stop-commands/,/^::[0-9a-f]\{32\}::$/p' "$T/log" | grep -E '^(l[0-9]+|The live output.*)$' | xargs; }
 ten=(l1 l2 l3 l4 l5 l6 l7 l8 l9 l10)
-reset; output "${ten[@]}"; seq_ job Running Running Running Complete; seq_ logs 3:cut 3:cut 7 all; passes "a broken log stream" bind dry-run
-is "every line once" "$(lines)" "${ten[*]}"
-reset; output "${ten[@]}"; seq_ job Running error error Running error Complete; seq_ pods error Pending error Running; seq_ logs 5:cut all; passes "short failures of the API" bind dry-run
-is "every line once again" "$(lines)" "${ten[*]}"
+reset; output "${ten[@]}"; seq_ job Running Complete; passes "a whole stream" bind dry-run
+is "is printed once" "$(lines)" "${ten[*]}"
+reset; output "${ten[@]}"; seq_ job Running Running Running Complete; seq_ logs 3:cut all; passes "a broken stream" bind dry-run
+is "the whole output follows" "$(lines)" "l1 l2 l3 The live output above broke off. The whole output: ${ten[*]}"
+reset; output "${ten[@]}"; seq_ job Running error error Running error Complete; seq_ pods error Pending error Running; seq_ logs 5:cut forbidden forbidden all; passes "short failures of the API" bind dry-run
+is "the whole output follows again" "$(lines)" "l1 l2 l3 l4 l5 The live output above broke off. The whole output: ${ten[*]}"
+reset; output "${ten[@]}"; sed -i 's/Z l/+01:00 l/' "$FAKE/log"; passes "a node in another time zone" bind dry-run; is "its output is whole" "$(lines)" "${ten[*]}"
+reset; output "l1" ""; printf '2026-12-22T12:00:09Z l2' >> "$FAKE/log"; passes "an empty line and no newline at the end" bind dry-run; is "nothing is lost" "$(lines)" "l1 l2"
+for lost in 0:node 2:node; do reset; output "${ten[@]}"; seq_ logs $lost; step bind dry-run && bad "a log lost on the node ($lost): green" || ok "a log lost on the node is red ($lost)"
+  is "it says so and gives no code" "$(grep -c '^\[not from the step\] unable to retrieve' "$T/log")$(code)" 1; done
+
 reset; seq_ job Running error; step bind dry-run && bad "the API is gone: passed" || { grep -q '^::error::.*may still be running as job step-bind-dry-' "$T/log" && ok "the API is gone: the result is called unknown" || { bad "the API is gone"; cat "$T/log"; }; }
 is "no code when the result is unknown" "$(code)" ""
 reset; seq_ job Running Running error; seq_ logs 1:cut; step bind dry-run
@@ -232,7 +245,10 @@ grep -q "patch job step-bind-apply-$RUN-1 " "$FAKE/calls" && ! grep -q delete "$
 jq '.items[-1].status = {completionTime: "2026-01-01T00:00:00Z", conditions: [{type: "Failed", status: "True"}]}' "$FAKE/jobs.json" > "$FAKE/j" && mv "$FAKE/j" "$FAKE/jobs.json"
 refuses "apply again after a cancelled apply" "needs its own dry run" bind apply "$C"
 RUN=900; COMMAND=cancel step bind dry-run && ok "a run cancelled before its step has nothing to stop" || bad "cancel without a Job"
-reset; passes "dry run" bind dry-run; RUN=$((RUN-1)); touch "$FAKE/no-patch"; COMMAND=cancel step bind dry-run && bad "a cancel that did not stop: green" || ok "a cancel that did not stop is red"
+RUN=901; seq_ patch error; COMMAND=cancel step bind dry-run && bad "cancel without the API: green" || { grep -q '^::error::cannot stop job' "$T/log" && ok "cancel without the API is red: it may still be running" || bad "cancel without the API"; }
+reset; passes "dry run" bind dry-run; RUN=$((RUN-1)); seq_ patch error error ok; COMMAND=cancel step bind dry-run && ok "cancel tries again" || bad "cancel gives up at once"
+COMMAND=cancel step $'x\n::error::hi' dry-run; grep -q '^::error::hi' "$T/log" && bad "cancel prints a command" || ok "cancel checks its inputs"
+reset; seq_ job Running; seq_ pods Pending; seq_ patch error; step bind dry-run; grep -q '^::error::.*could not be stopped: it may still start' "$T/log" && ok "a step that could not be stopped is called so" || { bad "stop failed"; cat "$T/log"; }
 
 cd "$ROOT"
 python3 - <<'P' > "$T/allowed.sh"

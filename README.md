@@ -36,7 +36,7 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
   these are `migrate-photos`, `migrate-widget-scene-urls`, `republish-device-config` and `strip-codec-comments`. Nothing here
   can tell that a command writes on a dry run: that is on the review of the step.
 - The output goes to GitHub, where every reader of the repository sees it: counters and ids only. Test that in the
-  service. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
+  service, and keep it short: the cluster keeps the last 10 MB. Emails, phones, tokens and passwords are cut from the output, but this is a net, not a permission.
 - The pull request says what the step changes and how to undo it, and has code-review and security verdicts on its head.
 
 ### Run it
@@ -52,7 +52,8 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
 | You see | It means |
 |---|---|
 | the step failed, or the run was cancelled | The step is stopped, a part may be written. Make a new dry run: it shows what is left |
-| "may still be running as job ..." | GitHub lost the cluster, not the step. Look at that job before anything else |
+| "may still be running as job ..." | GitHub lost the cluster, not the step. Start a new dry run later: it is refused while that job runs, and then shows what is left |
+| "output could not be read to the end" | A dry run gives no code then: start it again. An apply is done, its log is in the cluster for a week |
 | "is not the one on this branch" | The live version does not have this step yet: merge and roll out first |
 | a third run cancelled the waiting one | One step runs per service and environment, one waits |
 
