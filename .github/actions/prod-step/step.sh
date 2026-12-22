@@ -204,38 +204,24 @@ redact() {
 STAMP='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})( |$)'
 show() { LC_ALL=C sed -uE -e "s/$STAMP//" -e t -e 's/^/[not from the step] /' | redact; }
 
-# What the person sees while the step runs. It may break off: print_output has the last word.
-stream_output() {
-  local left=$((ends - SECONDS))
-  [ "$left" -gt 0 ] || return 0
-  timeout "$left" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" "$@" 2>"$work/error" | tee -a "$work/live" | show ||
-    echo >>"$work/live" # what was shown is not what was read: print it again at the end
-}
-
-read_log() {
-  local tries=0
-  until kubectl -n "$ENVIRONMENT" logs --timestamps "job/$job" --request-timeout=120s >"$1" 2>"$work/error"; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 3 ] || return 1
-    sleep "$POLL_SECONDS"
-  done
-}
-
-not_whole() { echo "$1" >"$work/error"; return 1; }
-
-# After the end of the step: the whole log, printed again only when the live output was not exactly that. Fails when the
-# output is not proven to be whole: a dry run opens an apply only when the person could read all of it.
-print_output() {
-  local first
-  read_log "$work/full" || return 1
-  if ! cmp -s "$work/live" "$work/full"; then
-    read_log "$work/again" && cmp -s "$work/full" "$work/again" || not_whole "two reads of the log differ" || return 1
-    echo; echo "The live output above broke off. The output kept by the cluster:"
-    show <"$work/full" || not_whole "it could not be printed" || return 1
+# Succeeds only when the person saw the whole output: one stream from the start of the step to its end that nothing broke,
+# equal to the log the cluster kept. Anything else is not guessed at. A dry run is then started again, it costs nothing.
+follow_output() {
+  local streamed="" broken="the connection to the log broke"
+  timeout "$(($(jq .deadline <<<"$plan") + START_POLLS * 5 + 60))" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" 2>"$work/error" |
+    tee "$work/live" | show && streamed=yes
+  while read_state && [ "$state" = Running ]; do sleep "$POLL_SECONDS"; done
+  if ! kubectl -n "$ENVIRONMENT" logs --timestamps "job/$job" --request-timeout=120s >"$work/kept" 2>"$work/error"; then
+    broken="the cluster did not give the log"
+  elif [ -n "$streamed" ] && cmp -s "$work/live" "$work/kept"; then
+    LC_ALL=C grep -qavE "$STAMP" "$work/live" || return 0
+    broken="the node could not read the log"
+  else
+    echo; echo "The live output above is not whole. What the cluster kept, the last 10 MB at most:"
+    show <"$work/kept"
   fi
-  ! LC_ALL=C grep -qavE "$STAMP" "$work/full" || not_whole "the node could not read the log" || return 1
-  first=$(LC_ALL=C grep -aoEm1 "$STAMP" "$work/live" || true)
-  [ -z "$first" ] || LC_ALL=C grep -qaF -- "$first" "$work/full" || not_whole "the node keeps only the last 10 MB: the step has to print less"
+  echo "$broken" >"$work/error"
+  return 1
 }
 
 wait_for_start() {
@@ -263,14 +249,6 @@ quoted() {
   "$@" || status=$?
   commands_on
   return "$status"
-}
-
-follow_output() {
-  : >"$work/live"
-  ends=$((SECONDS + $(jq .deadline <<<"$plan") + 60))
-  stream_output
-  until read_state && [ "$state" != Running ]; do sleep "$POLL_SECONDS"; stream_output --tail=0; done
-  print_output
 }
 
 # Why a step did not start or finish: its last output does not say that.
@@ -326,10 +304,10 @@ run() {
   if [[ "$state" != Complete* ]]; then
     explain
   elif [ "$printed" = no ] && [ "$MODE" = dry-run ]; then
-    fail "the dry run finished, but its output could not be read to the end ($(say "$(tail -1 "$work/error")")): it opens no apply, make a new one"
+    fail "the dry run finished, but you may not have seen all of its output ($(say "$(tail -1 "$work/error")")): it opens no apply. Start it again; if this repeats, the step has to print less"
   elif [ "$printed" = no ]; then
-    echo "::warning::$STEP finished on $ENVIRONMENT, but the end of its output could not be read: see the log of job $job"
-  elif [ "$MODE" = dry-run ] && [ ! -s "$work/full" ] && [ "$(jq -r .writes "$file")" = true ]; then
+    echo "::warning::$STEP finished on $ENVIRONMENT, but its output above may not be whole"
+  elif [ "$MODE" = dry-run ] && [ ! -s "$work/live" ] && [ "$(jq -r .writes "$file")" = true ]; then
     fail "the dry run printed nothing: it opens no apply, the command has to say what it would write"
   elif [ "$MODE" = dry-run ]; then
     kube label job "$job" prod-step/read=yes >/dev/null || fail "cannot mark the dry run as read: make a new one"

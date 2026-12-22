@@ -43,7 +43,6 @@ case "$1 $2" in
   "patch job") a=$(next patch ok); [ "$a" != error ] || refuse "connection to the server was refused"
     [ "$(jq --arg n "$3" 'any(.items[]; .metadata.name == $n)' "$FAKE/jobs.json")" = true ] || refuse 'Error from server (NotFound): jobs.batch "x" not found' ;;
   "logs "*) a=$(next logs all); [ "$a" != forbidden ] || refuse "pods/log is forbidden"
-    [[ "$*" != *--tail=0* ]] || exit 0
     [[ "$a" != tail:* ]] || { tail -n "${a#tail:}" "$FAKE/log"; exit; }
     head -n "$([ "${a%%:*}" = all ] && echo 999999 || echo "${a%%:*}")" "$FAKE/log"
     [[ "$a" != *:node ]] || echo "unable to retrieve container logs for containerd://1"
@@ -178,24 +177,31 @@ hides "an authorization header" 'Authorization: ApiKey 0123456789abcdef0123' 'Au
 hides "keys of AWS" 'id AKIAIOSFODNN7EXAMPLE' 'id [key]'
 hides "counters and ids alone" 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id' 'devices=120 monkey: 5 dev_eui=0004A30B001C0530 key_id'
 
-lines() { sed -n '/^::stop-commands/,/^::[0-9a-f]\{32\}::$/p' "$T/log" | grep -E '^(l[0-9]+|The live output.*)$' | xargs; }
+lines() { sed -n '/^::stop-commands/,/^::[0-9a-f]\{32\}::$/p' "$T/log" | grep -E '^(l[0-9]+|The live output.*)$' | sed 's/^The live.*/--/' | xargs; }
 ten=(l1 l2 l3 l4 l5 l6 l7 l8 l9 l10)
-reset; output "${ten[@]}"; seq_ job Running Complete; passes "a whole stream" bind dry-run
-is "is printed once" "$(lines)" "${ten[*]}"
-reset; output "${ten[@]}"; seq_ job Running Running Running Complete; seq_ logs 3:cut all; passes "a broken stream" bind dry-run
-is "the whole output follows" "$(lines)" "l1 l2 l3 The live output above broke off. The output kept by the cluster: ${ten[*]}"
-reset; output "${ten[@]}"; seq_ job Running error error Running error Complete; seq_ pods error Pending error Running; seq_ logs 5:cut forbidden forbidden all; passes "short failures of the API" bind dry-run
-is "the whole output follows again" "$(lines)" "l1 l2 l3 l4 l5 The live output above broke off. The output kept by the cluster: ${ten[*]}"
+# whole <name> <logs: stream, then the kept log...>: green with a code and every line once. torn: red, no code, the kept log shown.
+whole() { local n=$1; shift; reset; output "${ten[@]}"; seq_ job Running Running Complete; seq_ logs "$@"; passes "$n" bind dry-run; is "$n: every line once" "$(lines)" "${ten[*]}"; }
+torn() { local n=$1 want=$2; shift 2; reset; output "${ten[@]}"; seq_ job Running Running Complete; seq_ logs "$@"
+  step bind dry-run && bad "$n: green" || { grep -q '^::error::the dry run finished, but you may not have seen' "$T/log" && ok "red: $n" || { bad "$n: other reason"; cat "$T/log"; }; }
+  is "$n: no code, what was kept is shown" "$(code)$(lines)" "$want"; }
+whole "an unbroken stream" all all
+torn "a broken stream" "l1 l2 l3 -- ${ten[*]}" 3:cut all
+torn "a stream that ends early without an error" "l1 l2 l3 -- ${ten[*]}" 3 all
+torn "a stream that never opened, a rotated log" "-- l8 l9 l10" forbidden tail:3
+torn "a rotated log" "l1 l2 l3 -- l8 l9 l10" 3:cut tail:3
+torn "a rotated log after a whole stream" "${ten[*]} -- l8 l9 l10" all tail:3
+torn "a kept log cut short" "${ten[*]} -- l1 l2 l3 l4 l5" all 5
+torn "no kept log" "${ten[*]}" all forbidden
+torn "a log lost on the node" "" 0:node 0:node
+torn "the end lost on the node" "l1 l2" 2:node 2:node
+torn "the stream and the kept log broken at one place" "l1 l2 l3 -- l1 l2 l3" 3:cut 3
+reset; output "${ten[@]}"; seq_ job Running error error Running error Complete; seq_ pods error Pending error Running; passes "short failures of the API around the stream" bind dry-run
+is "every line once" "$(lines)" "${ten[*]}"
 reset; output "${ten[@]}"; sed -i 's/Z l/+01:00 l/' "$FAKE/log"; passes "a node in another time zone" bind dry-run; is "its output is whole" "$(lines)" "${ten[*]}"
 reset; output "l1" ""; printf '2026-12-22T12:00:09Z l2' >> "$FAKE/log"; passes "an empty line and no newline at the end" bind dry-run; is "nothing is lost" "$(lines)" "l1 l2"
-reset; output "${ten[@]}"; seq_ job Running Running Complete; seq_ logs 3:cut tail:3; step bind dry-run && bad "a rotated log: green" || { grep -q 'only the last 10 MB' "$T/log" && ok "a rotated log is red" || bad "a rotated log: other reason"; }
-is "and gives no code" "$(code)" ""
-reset; output "${ten[@]}"; seq_ job Running Running Complete; seq_ logs 3:cut all 5 all; step bind dry-run && bad "a final read cut short: green" || ok "a final read cut short is red"
 reset; output; step bind dry-run && bad "an empty dry run opens an apply" || { grep -q 'printed nothing' "$T/log" && ok "an empty dry run opens no apply" || bad "an empty dry run: other reason"; }
 reset; output; passes "a check may print nothing" look dry-run
 reset; output $'a\1b'; sed -i 's/\x01/\x00/' "$FAKE/log"; passes "a zero byte in the output" bind dry-run
-for lost in 0:node 2:node; do reset; output "${ten[@]}"; seq_ logs $lost; step bind dry-run && bad "a log lost on the node ($lost): green" || ok "a log lost on the node is red ($lost)"
-  is "it says so and gives no code" "$(grep -c '^\[not from the step\] unable to retrieve' "$T/log")$(code)" 1; done
 
 reset; seq_ job Running error; step bind dry-run && bad "the API is gone: passed" || { grep -q '^::error::.*may still be running as job step-bind-dry-' "$T/log" && ok "the API is gone: the result is called unknown" || { bad "the API is gone"; cat "$T/log"; }; }
 is "no code when the result is unknown" "$(code)" ""
@@ -205,7 +211,7 @@ reset; seq_ logs forbidden; step bind dry-run && bad "unread output: green" || o
 is "and gives no code" "$(code)" ""; C=$(job '.metadata.labels["prod-step/plan"]' | cut -c1-8); rm "$FAKE/logs.seq"
 refuses "apply after a dry run nobody read" "needs its own dry run" bind apply "$C"
 reset; passes "dry run" bind dry-run; C=$(code); seq_ logs forbidden; passes "an apply without readable output is what it is: done" bind apply "$C"
-grep -q '^::warning::.*output could not be read' "$T/log" && ok "with a warning" || bad "without a warning"
+grep -q '^::warning::.*may not be whole' "$T/log" && ok "with a warning" || bad "without a warning"
 
 reset; seq_ job Running; seq_ pods Pending; step bind dry-run && bad "no start: passed" || ok "a step that does not start is red"
 grep -q 'ImagePullBackOff no such image' "$T/log" && grep -q 'BackOff: token=\[hidden\] back-off' "$T/log" && ok "it says why" || { bad "it does not say why"; cat "$T/log"; }

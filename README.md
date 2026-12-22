@@ -54,7 +54,7 @@ Optional: `container` (the first one by default) and `memory` (up to `8Gi`).
 |---|---|
 | the step failed, or the run was cancelled | The step is stopped, unless the run says that it could not stop the job. A part may be written. Make a new dry run: it shows what is left |
 | "may still be running as job ..." | GitHub lost the cluster, not the step. Start a new dry run later: it is refused while that job runs, and then shows what is left |
-| "output could not be read to the end" | A dry run gives no code then: start it again. An apply is done, its log is in the cluster for a week |
+| "you may not have seen all of its output" | The connection to the log broke. The dry run gives no code: start it again |
 | "is not the one on this branch" | The live version does not have this step yet: merge and roll out first |
 | a third run cancelled the waiting one | One step runs per service and environment, one waits |
 
