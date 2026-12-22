@@ -56,6 +56,10 @@ on:
         description: "Units of admission policies only: an update that weakens a policy, or undoes a change made by hand in the cluster, stops the job"
         type: boolean
         default: false
+      weaker_allowed_file:
+        description: "File of the caller's repository with the lines the stop above prints; a committed line lets that one change through"
+        type: string
+        default: ""
     secrets:
       GOLANG_BUILDER_APP_ID:
         required: true
@@ -66,7 +70,7 @@ permissions: {}
 
 jobs:
   apply:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    if: contains(fromJSON('["push", "workflow_dispatch", "workflow_run"]'), github.event_name) && github.ref == 'refs/heads/main'
     # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
     runs-on:
       group: ${{ inputs.runner_group }}
@@ -112,8 +116,11 @@ jobs:
         id: units
         env:
           UNITS: ${{ inputs.units }}
+          KUBE_CONTEXT: ${{ inputs.kube_context }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
+          [[ $KUBE_CONTEXT != *-prod || $STOP_ON_WEAKER = true ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
           units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
           [ -n "$units" ] || { echo "no units listed"; exit 1; }
           while IFS= read -r u; do
@@ -193,6 +200,7 @@ jobs:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
+          ALLOWED_FILE: ${{ inputs.weaker_allowed_file }}
         run: |
           set -euo pipefail
           # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
@@ -207,6 +215,7 @@ jobs:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
+          ALLOWED_FILE: ${{ inputs.weaker_allowed_file }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do

@@ -61,19 +61,24 @@ b = copy.deepcopy(B if case.startswith("b-") else C if case.startswith("c-") els
 s = b.get("spec")
 if case in ("b-stronger",): s["validationActions"] = ["Warn", "Audit"]
 if case == "ignore-default": del s["failurePolicy"]
+if case == "ignore-null": s["failurePolicy"] = None
+if case == "b-evidence": s["validationActions"] = ["Warn", "Audit"]
 a = copy.deepcopy(b); s = a.get("spec")
 live, extra = "f1", {}
 if case == "text": s["validations"][0]["expression"] = "c"
 if case == "table": s["variables"][0]["expression"] = "{'a': 'z'}"
 if case == "more": s["validations"].append({"expression": "c"})
 if case == "fewer": s["validations"].pop()
-if case in ("ignore", "ignore-default"): s["failurePolicy"] = "Ignore"
+if case in ("ignore", "ignore-default", "ignore-null"): s["failurePolicy"] = "Ignore"
 if case == "constraints": s["matchConstraints"]["resourceRules"][0]["resources"] = ["pods/exec"]
 if case == "conditions": s["matchConditions"] = [{"name": "x", "expression": "false"}]
 if case == "paramkind": s["paramKind"] = {"kind": "ConfigMap"}
 if case == "b-warn": s["validationActions"] = ["Warn", "Audit"]
 if case == "b-stronger": s["validationActions"] = ["Deny", "Audit"]
 if case == "b-exempt": s["matchResources"]["namespaceSelector"]["matchExpressions"][0]["values"].append("prod")
+if case == "b-noaudit": s["validationActions"] = ["Deny"]
+if case == "b-evidence": s["validationActions"] = ["Warn"]
+if case == "b-label": a["metadata"]["labels"] = {"x": "y"}
 if case == "b-param": s["paramRef"]["name"] = "u"
 if case == "b-policy": s["policyName"] = "q"
 if case == "c-row": a["data"]["ns.prod"] = "a,z"
@@ -85,6 +90,8 @@ actions = ["create"] if case == "create" else ["no-op"] if case == "noop" else [
 before = {"yaml_body": json.dumps(b), "yaml_incluster": "f1", "live_manifest_incluster": live}
 after = {"yaml_body": json.dumps(a)}
 if case == "unknown": del after["yaml_body"]
+if case == "ignored-field": after["ignore_fields"] = ["spec"]
+if case == "no-fingerprint": del before["yaml_incluster"], before["live_manifest_incluster"]
 if case == "broken": after["yaml_body"] = "a: [b"
 json.dump({"resource_changes": [{"address": 'kubectl_manifest.r["p"]', "type": "kubectl_manifest", "change": {"actions": actions, "before": before, "after": after}}]}, open(out, "w"))
 PY
@@ -98,11 +105,17 @@ if command -v terraform > /dev/null; then
   weaker 0 text "the text of the check changes"
   weaker 0 table "the text of the check changes"
   weaker 0 more "the text of the check changes"
-  weaker 0 b-stronger ""
+  weaker 0 b-stronger "the binding changes, actions Warn+Audit -> Deny+Audit"
+  weaker 0 b-label "the binding changes"
   weaker 0 c-row "rows change: ns.prod"
   weaker 1 fewer "has fewer validations"
   weaker 1 ignore "failurePolicy is no longer Fail"
   weaker 1 ignore-default "failurePolicy is no longer Fail"
+  weaker 1 ignore-null "failurePolicy is no longer Fail"
+  weaker 1 b-noaudit "is no longer in the audit log"
+  weaker 1 b-evidence "is no longer in the audit log"
+  weaker 1 ignored-field "ignore_fields changes"
+  weaker 1 no-fingerprint "cannot be checked"
   weaker 1 constraints "matchConstraints changes"
   weaker 1 conditions "matchConditions changes"
   weaker 1 paramkind "paramKind changes"
@@ -117,9 +130,47 @@ if command -v terraform > /dev/null; then
   weaker 1 renamed "it becomes another object"
   weaker 1 unknown "cannot be checked"
   weaker 1 broken "the manifest cannot be read"
+
+  # a committed line lets one exact change through
+  line() { mkdir -p "$T/w-$1"; python3 -I "$T/plan.py" "$T/w-$1/plan.json" "$1"; (cd "$T" && GITHUB_STEP_SUMMARY=/dev/null python3 -I "$OLDPWD/$W" "w-$1" | grep -E '^[0-9a-f]{32} '); }
+  { echo "# agreed"; line b-warn; line drift; } > "$T/allowed"
+  export ALLOWED_FILE=$T/allowed
+  [ "$(grep -c ' w-' "$ALLOWED_FILE")" = 2 ] && ok "weaker: the stop prints the line to commit" || { bad "weaker: lines"; cat "$ALLOWED_FILE"; }
+  weaker 0 b-warn "allowed by the committed line"
+  weaker 0 drift "allowed by the committed line"
+  weaker 1 b-exempt "matchResources changes"
+  weaker 1 drift-only "was changed in the cluster by hand"
+  python3 -I - "$T/w-b-warn/plan.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1])); p["resource_changes"][0]["change"]["before"]["live_manifest_incluster"] = "f9"; json.dump(p, open(sys.argv[1], "w"))
+PY
+  (cd "$T" && GITHUB_STEP_SUMMARY=/dev/null python3 -I "$OLDPWD/$W" w-b-warn > "$T/log" 2>&1) && bad "weaker: a line used from another live state" || ok "weaker: a line is of no use from another live state"
+  sed -i '/ w-/d' "$ALLOWED_FILE"; weaker 1 b-warn "no longer denies"
+  ALLOWED_FILE=$T/absent weaker 1 b-stronger "absent"
+  unset ALLOWED_FILE
 else
   bad "weaker: terraform is not installed"
 fi
+
+python3 - <<'PY' && ok "the apply workflow checks both plans and refuses prod without the check" || bad "wiring of weaker.py"
+import yaml
+steps = {s.get("name"): s for s in yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]["steps"]}
+for name, unit in (("Stop on a delete or replace of anything but the allowed types, before anything is applied", "$UNITS"),
+                   ("Apply in the listed order (dependencies first), each on a fresh plan through the same gate", '"$u"')):
+    s = steps[name]
+    assert '[ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" %s\n' % unit in s["run"], name
+    assert s["env"]["STOP_ON_WEAKER"] == "${{ inputs.stop_on_weaker_policy }}" and s["env"]["ALLOWED_FILE"] == "${{ inputs.weaker_allowed_file }}"
+run = steps["Apply in the listed order (dependencies first), each on a fresh plan through the same gate"]["run"]
+assert run.index("weaker.py") < run.index("terragrunt apply")
+PY
+python3 -c '
+import yaml
+steps = yaml.safe_load(open(".github/workflows/apply-terragrunt.yml"))["jobs"]["apply"]["steps"]
+print(next(s["run"] for s in steps if s.get("name") == "The listed units"), end="")
+' > "$T/units.sh"
+units() { (cd "$T" && mkdir -p u && touch u/terragrunt.hcl && UNITS=u KUBE_CONTEXT=$1 STOP_ON_WEAKER=$2 GITHUB_SHA=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null bash "$T/units.sh" > "$T/log" 2>&1); }
+units admin@hetzner-k3s-prod false && bad "prod without the check" || ok "prod without the check is refused"
+units admin@hetzner-k3s-prod true && units admin@hetzner-k3s-dev false && ok "prod with the check and dev pass" || { bad "units step"; cat "$T/log"; }
 
 # both workflows take the gate by a full SHA (a tag named main would win over @main), and the pinned gate is the current one
 for w in apply-terragrunt plan-terragrunt; do
