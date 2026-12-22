@@ -16,7 +16,7 @@ say() { printf '%s' "$1" | tr -d '\r\n'; }
 stopped=
 commands_on() { [ -z "$stopped" ] || printf '\n::%s::\n' "$stopped"; stopped=; }
 fail() { commands_on; printf '::error::%s\n' "$(say "$1")"; exit 1; }
-kube() { kubectl -n "$ENVIRONMENT" "$@"; }
+kube() { kubectl -n "$ENVIRONMENT" "$@" --request-timeout=20s; }
 
 check_inputs() {
   [[ "$ENVIRONMENT" =~ ^(prod|kiloiot-prod|dev|kiloiot-dev)$ ]] || fail "unknown environment: $ENVIRONMENT"
@@ -154,12 +154,13 @@ create_job() {
 
 # Ends the step and keeps its Job: the record that the dry run was used.
 stop_job() {
-  local tries=0
-  until kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' --request-timeout=10s >/dev/null 2>"$work/error"; do
+  local tries=0 missing=0
+  until kube patch job "$job" --type=merge -p '{"spec":{"activeDeadlineSeconds":1}}' >/dev/null 2>"$work/error"; do
     tries=$((tries + 1))
     [ "$tries" -lt 12 ] || return 1
-    # The Job may be on its way when the run is cancelled right after its start.
-    [ "$tries" -lt 3 ] || ! grep -q NotFound "$work/error" || return 2
+    # The Job may be on its way when the run is cancelled right after its start: ask three times.
+    ! grep -q NotFound "$work/error" || missing=$((missing + 1))
+    [ "$missing" -lt 3 ] || return 2
     sleep "$POLL_SECONDS"
   done
 }
@@ -167,7 +168,7 @@ stop_job() {
 # A step on prod outlives a restart of the Kubernetes API: read again before giving up on it.
 read_kube() {
   local out tries=0 until=$((SECONDS + READ_SECONDS))
-  until out=$(kube get "$@" -o json --request-timeout=20s 2>"$work/error"); do
+  until out=$(kube get "$@" -o json 2>"$work/error"); do
     tries=$((tries + 1))
     [ "$tries" -lt "$READ_POLLS" ] && [ "$SECONDS" -lt "$until" ] || return 1
     sleep "$POLL_SECONDS"
@@ -189,9 +190,10 @@ redact() {
   local key='(pass(word|wd)?|secret|token|authorization|credentials?|(api|app|apps|nwk|nwks|private|access|secret)[_-]?(s[_-]?)?key)[a-z0-9_-]{0,40}'
   LC_ALL=C sed -uE -e 's#(://)[^[:space:]"]*@#\1[credentials]@#g' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[token]/g' -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]{8,}/\1 [token]/g' \
-    -e "s/($key"'\\+"[[:space:]]*:[[:space:]]*\\+")[^"\\]*/\1[hidden]/Ig' \
+    -e "s/($key"'\\+"[[:space:]]*:[[:space:]]*\\+")([^"\\]|\\{2,}.)*/\1[hidden]/Ig' \
     -e "s/($key"'"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)*/\1[hidden]/Ig' \
-    -e "s/($key'[[:space:]]*:[[:space:]]*')[^']*/\\1[hidden]/Ig" \
+    -e "s/($key'?[[:space:]]*[=:][[:space:]]*')([^'\\\\]|\\\\.)*/\\1[hidden]/Ig" \
+    -e "s/($key"'"?[[:space:]]*[=:][[:space:]]*(\[[[:space:]]*)?")([^"\\]|\\.)*/\1[hidden]/Ig' \
     -e "s/($key"'[[:space:]]*[=:][[:space:]]*"?)[^",[:space:]]+( +[A-Za-z0-9._~+\/=-]{16,})?/\1[hidden]/Ig' \
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/[email]/g' -e 's/\+[0-9][0-9 ()-]{6,}[0-9]/[phone]/g' \
     -e 's/(AKIA|ASIA)[A-Z0-9]{16}/[key]/g' -e 's/[A-Za-z0-9+\/]{60,}={0,2}/[long value]/g'
@@ -200,26 +202,40 @@ redact() {
 # Every line the step wrote has a timestamp. The node answers "no such log" in plain text and with success, so a line
 # without one is not from the step and means that the output is not whole.
 STAMP='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})( |$)'
-show() { sed -uE -e "s/$STAMP//" -e t -e 's/^/[not from the step] /' | redact; }
+show() { LC_ALL=C sed -uE -e "s/$STAMP//" -e t -e 's/^/[not from the step] /' | redact; }
 
 # What the person sees while the step runs. It may break off: print_output has the last word.
 stream_output() {
-  timeout "$(($(jq .deadline <<<"$plan") + START_POLLS * 5 + 60))" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" "$@" 2>"$work/error" | tee -a "$work/live" | show || true
+  local left=$((ends - SECONDS))
+  [ "$left" -gt 0 ] || return 0
+  timeout "$left" kubectl -n "$ENVIRONMENT" logs -f --timestamps "job/$job" "$@" 2>"$work/error" | tee -a "$work/live" | show ||
+    echo >>"$work/live" # what was shown is not what was read: print it again at the end
 }
 
-# After the end of the step: the whole log, read once. Printed again only when the stream was not exactly that.
-print_output() {
+read_log() {
   local tries=0
-  until kube logs --timestamps "job/$job" --request-timeout=120s >"$work/full" 2>"$work/error"; do
+  until kubectl -n "$ENVIRONMENT" logs --timestamps "job/$job" --request-timeout=120s >"$1" 2>"$work/error"; do
     tries=$((tries + 1))
     [ "$tries" -lt 3 ] || return 1
     sleep "$POLL_SECONDS"
   done
+}
+
+not_whole() { echo "$1" >"$work/error"; return 1; }
+
+# After the end of the step: the whole log, printed again only when the live output was not exactly that. Fails when the
+# output is not proven to be whole: a dry run opens an apply only when the person could read all of it.
+print_output() {
+  local first
+  read_log "$work/full" || return 1
   if ! cmp -s "$work/live" "$work/full"; then
-    echo; echo "The live output above broke off. The whole output:"
-    show <"$work/full"
+    read_log "$work/again" && cmp -s "$work/full" "$work/again" || not_whole "two reads of the log differ" || return 1
+    echo; echo "The live output above broke off. The output kept by the cluster:"
+    show <"$work/full" || not_whole "it could not be printed" || return 1
   fi
-  if LC_ALL=C grep -qvE "$STAMP" "$work/full"; then echo "the node could not read the log" >"$work/error"; return 1; fi
+  ! LC_ALL=C grep -qavE "$STAMP" "$work/full" || not_whole "the node could not read the log" || return 1
+  first=$(LC_ALL=C grep -aoEm1 "$STAMP" "$work/live" || true)
+  [ -z "$first" ] || LC_ALL=C grep -qaF -- "$first" "$work/full" || not_whole "the node keeps only the last 10 MB: the step has to print less"
 }
 
 wait_for_start() {
@@ -251,6 +267,7 @@ quoted() {
 
 follow_output() {
   : >"$work/live"
+  ends=$((SECONDS + $(jq .deadline <<<"$plan") + 60))
   stream_output
   until read_state && [ "$state" != Running ]; do sleep "$POLL_SECONDS"; stream_output --tail=0; done
   print_output
@@ -312,6 +329,8 @@ run() {
     fail "the dry run finished, but its output could not be read to the end ($(say "$(tail -1 "$work/error")")): it opens no apply, make a new one"
   elif [ "$printed" = no ]; then
     echo "::warning::$STEP finished on $ENVIRONMENT, but the end of its output could not be read: see the log of job $job"
+  elif [ "$MODE" = dry-run ] && [ ! -s "$work/full" ] && [ "$(jq -r .writes "$file")" = true ]; then
+    fail "the dry run printed nothing: it opens no apply, the command has to say what it would write"
   elif [ "$MODE" = dry-run ]; then
     kube label job "$job" prod-step/read=yes >/dev/null || fail "cannot mark the dry run as read: make a new one"
   fi
