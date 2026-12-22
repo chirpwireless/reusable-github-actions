@@ -86,7 +86,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@main
+      - uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@CHIRP-5196-try
         with:
           step: ${{ inputs.step }}
           environment: ${{ inputs.environment }}
@@ -94,7 +94,7 @@ jobs:
           code: ${{ inputs.code }}
           production: ${{ needs.gate.outputs.prod }}
       - if: cancelled()
-        uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@main
+        uses: chirpwireless/reusable-github-actions/.github/actions/prod-step@CHIRP-5196-try
         with:
           step: ${{ inputs.step }}
           environment: ${{ inputs.environment }}
