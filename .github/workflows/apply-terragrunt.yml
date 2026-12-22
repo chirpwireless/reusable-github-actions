@@ -52,6 +52,10 @@ on:
         description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
         type: string
         default: "terraform_data random_id"
+      stop_on_weaker_policy:
+        description: "Units of admission policies only: an update that weakens a policy, or undoes a change made by hand in the cluster, stops the job"
+        type: boolean
+        default: false
     secrets:
       GOLANG_BUILDER_APP_ID:
         required: true
@@ -71,7 +75,8 @@ jobs:
       contents: read
       id-token: write
     concurrency:
-      group: apply-terragrunt-${{ github.repository }}
+      # per runner group: one pending job is kept per group, so prod and dev would push each other out
+      group: apply-terragrunt-${{ github.repository }}-${{ inputs.runner_group }}
       cancel-in-progress: false
     env:
       TF_IN_AUTOMATION: "1"
@@ -187,11 +192,13 @@ jobs:
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
           # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
           rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
+          [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" $UNITS
           [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
 
       - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
@@ -199,6 +206,7 @@ jobs:
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do
@@ -206,6 +214,7 @@ jobs:
             rc=0; python3 -I "$RUNNER_TEMP/gate.py" "$u" || rc=$?
             [ "$rc" = 3 ] && continue
             [ "$rc" = 0 ] || exit 1
+            [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" "$u"
             # stdout carries the Outputs: block; the summary already names every change
             (cd "$u" && terragrunt apply -lock-timeout=5m tfplan >/dev/null)
           done <<<"$UNITS"

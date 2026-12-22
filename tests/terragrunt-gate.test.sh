@@ -43,6 +43,84 @@ gate 1 "the stop names the address" fwdelete && grep -qF 'fwdelete: delete hclou
 grep -qF 'Not applied: delete or replace outside random_id terraform_data needs the owner' "$T/summary" && ok "summary says who decides" || bad "summary says who decides"
 gate 0 "addresses in the log" update && grep -qF 'update: update kubectl_manifest.r0' "$T/log" && ok "log lists the change" || bad "log lists the change"
 
+# weaker.py: updates of admission policies, on plans shaped as the kubectl provider writes them
+W=.github/actions/terragrunt-gate/weaker.py
+cat > "$T/plan.py" <<'PY'
+# plan.py <out> <case>: one update of a policy or binding, before and after
+import copy, json, sys
+P = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "p"},
+     "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [{"resources": ["pods"]}]},
+              "variables": [{"name": "t", "expression": "{'a': '${x} %{y}'}"}],
+              "validations": [{"expression": "a\\d"}, {"expression": "b"}]}}
+B = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "p"},
+     "spec": {"policyName": "p", "validationActions": ["Deny", "Audit"], "paramRef": {"name": "t"},
+              "matchResources": {"namespaceSelector": {"matchExpressions": [{"operator": "NotIn", "values": ["kube-system"]}]}}}}
+C = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "eso-path-table"}, "data": {"ns.prod": "a", "ns.idp": "b"}}
+out, case = sys.argv[1:]
+b = copy.deepcopy(B if case.startswith("b-") else C if case.startswith("c-") else P)
+s = b.get("spec")
+if case in ("b-stronger",): s["validationActions"] = ["Warn", "Audit"]
+if case == "ignore-default": del s["failurePolicy"]
+a = copy.deepcopy(b); s = a.get("spec")
+live, extra = "f1", {}
+if case == "text": s["validations"][0]["expression"] = "c"
+if case == "table": s["variables"][0]["expression"] = "{'a': 'z'}"
+if case == "more": s["validations"].append({"expression": "c"})
+if case == "fewer": s["validations"].pop()
+if case in ("ignore", "ignore-default"): s["failurePolicy"] = "Ignore"
+if case == "constraints": s["matchConstraints"]["resourceRules"][0]["resources"] = ["pods/exec"]
+if case == "conditions": s["matchConditions"] = [{"name": "x", "expression": "false"}]
+if case == "paramkind": s["paramKind"] = {"kind": "ConfigMap"}
+if case == "b-warn": s["validationActions"] = ["Warn", "Audit"]
+if case == "b-stronger": s["validationActions"] = ["Deny", "Audit"]
+if case == "b-exempt": s["matchResources"]["namespaceSelector"]["matchExpressions"][0]["values"].append("prod")
+if case == "b-param": s["paramRef"]["name"] = "u"
+if case == "b-policy": s["policyName"] = "q"
+if case == "c-row": a["data"]["ns.prod"] = "a,z"
+if case == "drift": s["validations"][0]["expression"] = "c"; live = "f2"
+if case == "drift-only": live = "f2"
+if case == "other-kind": a["kind"] = b["kind"] = "ClusterRole"; a["rules"] = []
+if case == "renamed": a["metadata"]["name"] = "q"
+actions = ["create"] if case == "create" else ["no-op"] if case == "noop" else ["update"]
+before = {"yaml_body": json.dumps(b), "yaml_incluster": "f1", "live_manifest_incluster": live}
+after = {"yaml_body": json.dumps(a)}
+if case == "unknown": del after["yaml_body"]
+if case == "broken": after["yaml_body"] = "a: [b"
+json.dump({"resource_changes": [{"address": 'kubectl_manifest.r["p"]', "type": "kubectl_manifest", "change": {"actions": actions, "before": before, "after": after}}]}, open(out, "w"))
+PY
+# weaker <expected rc> <case> <text in the log>
+weaker() { mkdir -p "$T/w-$2"; python3 -I "$T/plan.py" "$T/w-$2/plan.json" "$2"; : > "$T/summary"
+  (cd "$T" && GITHUB_STEP_SUMMARY="$T/summary" python3 -I "$OLDPWD/$W" "w-$2" > "$T/log" 2>&1); local rc=$?
+  if [ "$rc" = "$1" ] && { [ -n "$3" ] || [ ! -s "$T/log" ]; } && grep -qF -- "$3" <<<"$(cat "$T/log")"; then ok "weaker: $2"; else bad "weaker: $2: rc $rc, want $1 with '$3'"; sed 's/^/     /' "$T/log"; fi; }
+if command -v terraform > /dev/null; then
+  weaker 0 noop ""
+  weaker 0 same-text ""
+  weaker 0 text "the text of the check changes"
+  weaker 0 table "the text of the check changes"
+  weaker 0 more "the text of the check changes"
+  weaker 0 b-stronger ""
+  weaker 0 c-row "rows change: ns.prod"
+  weaker 1 fewer "has fewer validations"
+  weaker 1 ignore "failurePolicy is no longer Fail"
+  weaker 1 ignore-default "failurePolicy is no longer Fail"
+  weaker 1 constraints "matchConstraints changes"
+  weaker 1 conditions "matchConditions changes"
+  weaker 1 paramkind "paramKind changes"
+  weaker 1 b-warn "no longer denies"
+  weaker 1 b-exempt "matchResources changes"
+  weaker 1 b-param "paramRef changes"
+  weaker 1 b-policy "policyName changes"
+  weaker 1 drift "was changed in the cluster by hand"
+  weaker 1 drift-only "was changed in the cluster by hand"
+  weaker 1 create "is not an update of a manifest"
+  weaker 1 other-kind "ClusterRole is not a kind this check knows"
+  weaker 1 renamed "it becomes another object"
+  weaker 1 unknown "cannot be checked"
+  weaker 1 broken "the manifest cannot be read"
+else
+  bad "weaker: terraform is not installed"
+fi
+
 # both workflows take the gate by a full SHA (a tag named main would win over @main), and the pinned gate is the current one
 for w in apply-terragrunt plan-terragrunt; do
   pins=$(grep -oE 'actions/terragrunt-gate@[^ ]+' ".github/workflows/$w.yml")

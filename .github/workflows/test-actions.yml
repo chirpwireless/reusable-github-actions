@@ -19,6 +19,10 @@ jobs:
           persist-credentials: false
           # the gate test compares the pinned commit with the current gate
           fetch-depth: 0
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.14.6
+          terraform_wrapper: false
       - name: Shell scripts of the actions and workflows
         run: |
           bash tests/content-image.test.sh
