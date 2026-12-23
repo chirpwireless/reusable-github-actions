@@ -41,8 +41,12 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 # Only runs of the trusted branch itself: an intermediate commit of a merged branch is on it, but its push run executed that branch's files.
 runs=$(SHA=$SHA REPO=$REPO BRANCH=$branch gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=push&status=success&per_page=100" \
   --jq '.workflow_runs[] | select(.event == "push" and .conclusion == "success" and .head_sha == env.SHA and .head_branch == env.BRANCH and .repository.full_name == env.REPO and .head_repository.full_name == env.REPO) | .id')
+# A deploy that is a job of the push run itself: the run is not over, but the build jobs it needs are.
+own=$(SHA=$SHA REPO=$REPO BRANCH=$branch gh api "repos/$REPO/actions/runs/${GITHUB_RUN_ID:?}" \
+  --jq 'select(.status != "completed" and .event == "push" and .head_sha == env.SHA and .head_branch == env.BRANCH and .repository.full_name == env.REPO and .head_repository.full_name == env.REPO) | .id') \
+  || die "cannot read this run"
 : > "$T/pins"
-for id in $runs; do
+for id in $runs $own; do
   [[ $id =~ ^[0-9]+$ ]] || die "unexpected run id '$id'"
   names=$(gh api "repos/$REPO/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name | select(startswith("image-digest-"))')
   [ -n "$names" ] || continue

@@ -36,5 +36,15 @@ envs fail "a pull request" "prod" EVENT=pull_request
 envs fail "a push to develop" "prod" REF=refs/heads/develop
 envs fail "a manual run" "prod" EVENT=workflow_dispatch
 
+# A permission the caller does not grant refuses the whole Build of every service before it starts.
+python3 - <<'EOF' && ok "the caller grants the permissions, pin_images is off by default and passed on" || bad "wiring"
+import yaml
+w = yaml.safe_load(open(".github/workflows/deploy-prod.yml"))
+j = w["jobs"]
+assert "permissions" not in w and "permissions" not in j["deploy"] and j["environments"]["permissions"] == {}
+assert w[True]["workflow_call"]["inputs"]["pin_images"]["default"] is False
+assert j["deploy"]["with"]["pin_images"] == "${{ inputs.pin_images }}"
+EOF
+
 echo; echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
