@@ -113,10 +113,11 @@ jobs:
         env:
           UNITS: ${{ inputs.units }}
           KUBE_CONTEXT: ${{ inputs.kube_context }}
+          RUNNER_GROUP: ${{ inputs.runner_group }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
-          [[ $KUBE_CONTEXT != *-prod || $STOP_ON_WEAKER = true ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
+          [[ $STOP_ON_WEAKER = true || ( $KUBE_CONTEXT != *-prod* && $RUNNER_GROUP != *-prod* ) ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
           units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
           [ -n "$units" ] || { echo "no units listed"; exit 1; }
           while IFS= read -r u; do
