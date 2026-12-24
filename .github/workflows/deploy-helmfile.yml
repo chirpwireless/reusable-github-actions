@@ -51,16 +51,18 @@ jobs:
       extra_env: ${{steps.fetch-version.outputs.extra-env}}
       sha: ${{steps.digests.outputs.sha}}
       pins: ${{steps.digests.outputs.pins}}
-      outdated: ${{steps.newest.outputs.outdated}}
+      ref: ${{steps.newest.outputs.ref}}
     steps:
-      # Builds of one branch run side by side, so an older one may end last. Prod has its own rule: only the tip of main.
-      - name: An older build does not replace a newer one
+      # Builds of one branch run side by side, so an older one may end last: then the newest finished build is deployed instead.
+      # Prod has its own rule: only the tip of main.
+      - name: The newest finished build of the branch
         id: newest
         if: ${{ needs.gate.outputs.prod != 'true' && github.event_name == 'workflow_run' }}
         shell: bash
         env:
           BRANCH: ${{ github.event.workflow_run.head_branch }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          SUITE: ${{ github.event.workflow_run.check_suite_id }}
           VERSION: ${{ inputs.version }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -68,35 +70,43 @@ jobs:
           set -euo pipefail
           # what cannot be read is deployed, as before this check
           skip() { echo "::warning::$1: deployed without looking for a newer build"; exit 0; }
+          runs() { gh api --paginate "repos/$REPO/$1?filter=all&per_page=100" -q '.check_runs[] | {id, name, conclusion, suite: .check_suite.id}' | jq -s .; }
           [ "$VERSION" = "$SHA" ] || skip "the version is not the commit of the build"
+          [[ $SUITE =~ ^[0-9]+$ ]] || skip "the build has no check suite"
           commits=$(gh api --paginate "repos/$REPO/compare/$SHA...$(jq -rn --arg b "$BRANCH" '$b|@uri')" \
             -q '.commits[] | "\(.sha) \(.parents[0].sha // "")"') || skip "the branch cannot be read"
           declare -A parent=(); tip=
           while read -r c p; do [ -z "$c" ] || { parent[$c]=$p; tip=$c; }; done <<<"$commits"
+          [ -n "$tip" ] || exit 0
+          # the jobs of a build of this service; chirp:version may stand in the suite of another workflow
+          jobs=$(runs "check-suites/$SUITE/check-runs" | jq -c '[.[].name | select(. != "chirp:version")] | unique') || skip "the build cannot be read"
+          [ "$jobs" != '[]' ] || skip "the build has no jobs"
           # the merges of the branch after this one, newest first; commits of the merged branches are not on this line
-          for ((c = 0; c < 20 && ${#tip}; c++)); do
-            [ "$tip" != "$SHA" ] || break
-            runs=$(gh api "repos/$REPO/commits/$tip/check-runs?filter=all&per_page=100" -q '.check_runs') || skip "the builds of ${tip:0:7} cannot be read"
-            # built: every job of the run that left the version has ended without a failure
-            if jq -e '. as $all | [.[] | select(.name == "chirp:version" and .conclusion == "success") | .check_suite.id] | unique
-                | any(. as $s | $all | map(select(.check_suite.id == $s)) | all(.conclusion | IN("success", "skipped", "neutral")))' <<<"$runs" > /dev/null; then
-              echo "outdated=true" >> "$GITHUB_OUTPUT"
-              echo "::notice title=Not deployed::${SHA:0:7} is older than ${tip:0:7}, which is already built and deploys itself"
+          for ((c = 0; c < 20; c++)); do
+            [ "$tip" != "$SHA" ] && [ -n "${parent[$tip]+x}" ] || break
+            all=$(runs "commits/$tip/check-runs") || skip "the builds of ${tip:0:7} cannot be read"
+            if jq -e --argjson jobs "$jobs" '
+                def good: .conclusion | IN("success", "skipped", "neutral");
+                any(.[]; .name == "chirp:version" and .conclusion == "success") and
+                (group_by(.suite) | any(group_by(.name) | map(max_by(.id)) | ($jobs - map(.name) == []) and all(.[]; good)))' <<<"$all" > /dev/null; then
+              echo "ref=$tip" >> "$GITHUB_OUTPUT"
+              echo "::notice title=A newer build is deployed::${tip:0:7} instead of ${SHA:0:7}, which is older"
               exit 0
             fi
-            tip=${parent[$tip]:-}
+            tip=${parent[$tip]}
+            [ -n "$tip" ] || break
           done
       - id: fetch-version
         uses: chirpwireless/reusable-github-actions/.github/actions/version-fetch@main
         with:
-          git-ref: ${{ inputs.version }}
+          git-ref: ${{ needs.gate.outputs.prod != 'true' && steps.newest.outputs.ref || inputs.version }}
           extra-versions: ${{ inputs.extra_versions }}
           production: ${{ needs.gate.outputs.prod == 'true' }}
       - id: digests
         if: ${{ inputs.pin_images }}
         uses: chirpwireless/reusable-github-actions/.github/actions/trusted-image-digests@main
         with:
-          git-ref: ${{ inputs.version }}
+          git-ref: ${{ needs.gate.outputs.prod != 'true' && steps.newest.outputs.ref || inputs.version }}
           production: ${{ needs.gate.outputs.prod == 'true' }}
       - env:
           VERSION: ${{ steps.fetch-version.outputs.version }}
@@ -121,7 +131,7 @@ jobs:
   deploy:
     name: "Deploy to ${{inputs.environment}}"
     needs: [fetch_version, gate]
-    if: ${{ needs.gate.outputs.prod != 'true' && needs.fetch_version.outputs.outdated != 'true' || needs.gate.outputs.prod == 'true' && (contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) && (github.event_name != 'push' || github.actor == github.triggering_actor)) }}
+    if: ${{ needs.gate.outputs.prod != 'true' || (contains(fromJSON(needs.gate.outputs.deployers), github.triggering_actor) && (github.event_name != 'push' || github.actor == github.triggering_actor)) }}
     runs-on:
       group: ${{ needs.gate.outputs.prod == 'true' && 'hetzner-k3s-prod' || (inputs.environment == 'staging' || inputs.environment == 'kiloiot-staging' || inputs.environment == 'fleet-staging') && 'hetzner-k3s-staging' || 'hetzner-k3s-dev' }}
     environment:
@@ -135,7 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.version }}
+          ref: ${{ needs.gate.outputs.prod != 'true' && needs.fetch_version.outputs.ref || inputs.version }}
           fetch-depth: ${{ env.IS_PROD != 'true' && 1 || 0 }}
       - name: Production deploys only commits and images from the main branch
         if: env.IS_PROD == 'true'
