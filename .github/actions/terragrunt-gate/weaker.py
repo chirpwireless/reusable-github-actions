@@ -49,7 +49,7 @@ def table(b, a):
     for row in sorted(k for k in set(bd) | set(ad) if bd.get(k) != ad.get(k) and not k.startswith("ns.")):
         if row != "claimed-paths":
             yield "row %s changes" % row
-        elif not set((bd.get(row) or "").split(",")) <= set((ad.get(row) or "").split(",")):  # computed from the ns.* rows: it may only grow
+        elif not set((bd.get(row) or "").split(",")) - {""} <= set((ad.get(row) or "").split(",")):  # computed from the ns.* rows: it may only grow
             yield "row claimed-paths loses a path"
 
 

@@ -59,6 +59,7 @@ C = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "eso-path-tab
 out, case = sys.argv[1:]
 b = copy.deepcopy(B if case.startswith("b-") else C if case.startswith("c-") else P)
 s = b.get("spec")
+if case == "c-claimed-first": b["data"]["claimed-paths"] = ""
 if case in ("b-stronger",): s["validationActions"] = ["Warn", "Audit"]
 if case == "ignore-default": del s["failurePolicy"]
 if case == "ignore-null": s["failurePolicy"] = None
@@ -87,6 +88,7 @@ if case == "c-crown": a["data"]["crown-paths"] = "k/x"
 if case == "c-reader": a["data"]["crown-readers"] = "prod/x:k/zitadel"
 if case == "c-no-crown": del a["data"]["crown-paths"]
 if case == "c-claimed-more": a["data"].update({"ns.prod": "a,k/z", "claimed-paths": "k/x,k/y,k/z"})
+if case == "c-claimed-first": a["data"].update({"ns.prod": "k/", "claimed-paths": "k/x"})
 if case == "c-claimed-less": a["data"]["claimed-paths"] = "k/x"
 if case == "c-no-data": del a["data"]
 if case == "c-immutable": a["immutable"] = True
@@ -118,6 +120,7 @@ if command -v terraform > /dev/null; then
   weaker 0 c-row "rows change: ns.prod"
   weaker 0 c-new-row "rows change: ns.new"
   weaker 0 c-claimed-more "rows change: claimed-paths, ns.prod"
+  weaker 0 c-claimed-first "rows change: claimed-paths, ns.prod"
   weaker 1 c-crown "row crown-paths changes"
   weaker 1 c-reader "row crown-readers changes"
   weaker 1 c-no-crown "row crown-paths changes"
@@ -196,7 +199,7 @@ apply b-warn text && bad "apply went past a weaker binding" || { [ ! -s "$T/appl
 units() { (cd "$T" && mkdir -p u && touch u/terragrunt.hcl && UNITS=u KUBE_CONTEXT=$1 STOP_ON_WEAKER=$2 RUNNER_GROUP=$3 GITHUB_SHA=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null bash "$T/units.sh" > "$T/log" 2>&1); }
 units admin@hetzner-k3s-prod false hetzner-k8s-apply && bad "prod without the check" || ok "prod without the check is refused"
 units admin@hetzner-k3s-prod-fsn1 false hetzner-k8s-apply && bad "a renamed prod context without the check" || ok "a renamed prod context without the check is refused"
-units admin@anything false hetzner-k8s-apply-prod && bad "the prod runners without the check" || ok "the prod runners without the check are refused"
+units admin@anything false Hetzner-k8s-apply-PROD && bad "the prod runners without the check" || ok "the prod runners without the check are refused"
 units admin@hetzner-k3s-prod true hetzner-k8s-apply-prod && units admin@hetzner-k3s-dev false hetzner-k8s-apply && ok "prod with the check and dev pass" || { bad "units step"; cat "$T/log"; }
 
 # both workflows take the gate by a full SHA (a tag named main would win over @main), and the pinned gate is the current one
