@@ -24,13 +24,16 @@ on:
         description: "Passed to deploy-helmfile.yml"
         type: string
         default: ""
-
-permissions: {}
+      pin_images:
+        description: "Passed to deploy-helmfile.yml; the caller also grants actions: read, and its deploy job needs every job that records a digest"
+        type: boolean
+        default: false
 
 jobs:
   environments:
     name: "Prod environments of the merge"
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       list: ${{ steps.parse.outputs.list }}
     steps:
@@ -58,11 +61,8 @@ jobs:
       matrix:
         environment: ${{ fromJSON(needs.environments.outputs.list) }}
       fail-fast: false
+    # No permissions here: the caller grants them. A list with actions: read would break every caller that does not grant it.
     uses: chirpwireless/reusable-github-actions/.github/workflows/deploy-helmfile.yml@main
-    permissions:
-      contents: read
-      packages: read
-      checks: read
     with:
       environment: ${{ matrix.environment }}
       version: ${{ github.sha }}
@@ -70,3 +70,4 @@ jobs:
       namespace: ${{ inputs.namespace }}
       extra_versions: ${{ inputs.extra_versions }}
       render_policy_cmd: ${{ inputs.render_policy_cmd }}
+      pin_images: ${{ inputs.pin_images }}

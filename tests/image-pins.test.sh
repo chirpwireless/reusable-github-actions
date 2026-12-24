@@ -40,6 +40,7 @@ case "$1 $2" in
   "api repos/chirpwireless/svc/activity?"*) echo "$2" >> "$F/activity-query"; printf '%s\n' "$STUB_ACT" | jq -R 'select(. != "") | split(" ") | {activity_type: .[0], ref: .[1], after: .[2], before: env.STUB_BEFORE}' | jq -s . | jq -r "$(jqf "$@")" ;;
   "api repos/chirpwireless/svc/compare/"*) echo "$2" >> "$F/compared"; echo "$STUB_STATUS" ;;
   "api repos/chirpwireless/svc/actions/runs?"*) echo "$2" >> "$F/runs-query"; jq -r "$(jqf "$@")" "$F/runs.json" ;;
+  "api repos/chirpwireless/svc/actions/runs/99") [ -z "${STUB_OWN_FAILS:-}" ] || exit 1; jq -r "$(jqf "$@")" "$F/own.json" ;;
   "api repos/chirpwireless/svc/actions/runs/"*) id=${2#repos/chirpwireless/svc/actions/runs/}; id=${id%%/*}; jq -r "$(jqf "$@")" "$F/artifacts-$id.json" ;;
   "run download") [ "$4 $5 $6 $7 $8" = "-R chirpwireless/svc -p image-digest-* -D" ] || exit 3; dir=${9:?}; mkdir -p "$dir"; cp -RP "$F/dl-$3/." "$dir/" ;;
   *) echo "stub gh: unexpected $*" >&2; exit 2 ;;
@@ -54,6 +55,11 @@ run_json() { # id event conclusion head_sha head_branch head_repo ...
       '. + [{id:$id, event:$ev, conclusion:$co, head_sha:$hs, head_branch:$hb, repository:{full_name:"chirpwireless/svc"}, head_repository:{full_name:$rp}}]' <<< "$out"); done
   jq -c '{workflow_runs: .}' <<< "$out" > "$S/runs.json"
 }
+# own <status> <event> <head_sha> <head_branch> <head_repo>: the run the lookup itself is a part of, id 99
+own() { jq -nc --arg st "$1" --arg ev "$2" --arg hs "$3" --arg hb "$4" --arg rp "$5" \
+  '{id: 99, status: $st, event: $ev, conclusion: null, head_sha: $hs, head_branch: $hb, repository: {full_name: "chirpwireless/svc"}, head_repository: {full_name: $rp}}' > "$S/own.json"; }
+own in_progress workflow_dispatch "$SHA" main chirpwireless/svc
+export GITHUB_RUN_ID=99
 artifacts() { # id name...
   local id=$1; shift
   printf '%s\n' "$@" | jq -R . | jq -sc '{artifacts: map({name: ., expired: false})}' > "$S/artifacts-$id.json"
@@ -123,6 +129,23 @@ artifacts 11 image-digest-svc; mkdir -p "$S/dl-11/image-digest-svc"; printf '%s\
 refused "pin.txt that is a link" "$T/glog" "has no pin.txt" lookup
 artifacts 11 other-artifact
 refused "no digests recorded" "$T/glog" "recorded image digests" lookup
+
+# --- a deploy inside the push run: that run is still in progress
+run_json; artifacts 99 image-digest-svc; pin 99 image-digest-svc "ghcr.io/chirpwireless/svc:1.2.3-ccccccc@$D1"
+refused "own run started by hand" "$T/glog" "recorded image digests" lookup
+own in_progress push "$SHA" main chirpwireless/svc
+lookup && [ "$(pins_out)" = "ghcr.io/chirpwireless/svc:1.2.3-ccccccc@$D1" ] && ok "lookup: the push run it is a part of" || { bad "own run"; cat "$T/glog"; }
+own queued push "$SHA" main chirpwireless/svc; lookup && ok "lookup: its own run while the other brand waits" || { bad "own run queued"; cat "$T/glog"; }
+own in_progress push "$SHA" main chirpwireless/svc
+run_json 11 push success "$SHA" main chirpwireless/svc; artifacts 11 image-digest-svc; pin 11 image-digest-svc "ghcr.io/chirpwireless/svc:1.2.3-ccccccc@$D2"
+refused "own run and an earlier run with another digest" "$T/glog" "different digests" lookup
+run_json
+own in_progress push "$OTHER" main chirpwireless/svc; refused "own run of another commit" "$T/glog" "recorded image digests" lookup
+own in_progress push "$SHA" feature-x chirpwireless/svc; refused "own run of another branch" "$T/glog" "recorded image digests" lookup
+own in_progress push "$SHA" main fork/svc; refused "own run of a fork" "$T/glog" "recorded image digests" lookup
+own completed push "$SHA" main chirpwireless/svc; refused "own run that is over without success" "$T/glog" "recorded image digests" lookup
+refused "own run that cannot be read" "$T/glog" "cannot read this run" with STUB_OWN_FAILS=1 lookup
+own in_progress workflow_dispatch "$SHA" main chirpwireless/svc
 
 # --- pin-images.py
 R=.github/actions/image-pins/pin-images.py
