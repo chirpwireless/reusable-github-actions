@@ -1,4 +1,4 @@
-// Evaluates runs-on of the build job of build-go.yml: the expression uses only operators that mean the same in JavaScript.
+// Evaluates runs-on of the build job of build-go.yml as JavaScript. One difference: Actions compares strings without case.
 const test = require('node:test');
 const assert = require('node:assert');
 const {readFileSync} = require('node:fs');
@@ -30,5 +30,11 @@ test('everything else stays on our machines', () => {
         ['push', MAIN, 'transport-service'],
         ['push', MAIN, 'rule-modeler'],
         ['push', MAIN, 'bff'],
+        ['push', MAIN, 'subscription'],
+        ['push', MAIN, undefined],
     ]) assert.deepStrictEqual(machine(event, ref, repo), OURS, `${event} ${ref} ${repo}`);
+});
+
+test('one repository is on the list: another one is added here on purpose', () => {
+    assert.deepStrictEqual(JSON.parse(expression.match(/contains\(fromJSON\('(\[.*?\])'\)/)[1]), ['rule-modeler-engine']);
 });
