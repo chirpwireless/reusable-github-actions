@@ -52,6 +52,10 @@ on:
         description: "Space-separated resource types whose delete or replace is applied; any other delete or replace stops the job"
         type: string
         default: "terraform_data random_id"
+      stop_on_weaker_policy:
+        description: "Units of admission policies only: an update that weakens a policy, or undoes a change made by hand in the cluster, stops the job"
+        type: boolean
+        default: false
     secrets:
       GOLANG_BUILDER_APP_ID:
         required: true
@@ -62,7 +66,7 @@ permissions: {}
 
 jobs:
   apply:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    if: contains(fromJSON('["push", "workflow_dispatch", "workflow_run"]'), github.event_name) && github.ref == 'refs/heads/main'
     # no environment: here: it would turn the OIDC subject into repo:...:environment:..., which the Vault and AWS roles do not trust
     runs-on:
       group: ${{ inputs.runner_group }}
@@ -71,7 +75,8 @@ jobs:
       contents: read
       id-token: write
     concurrency:
-      group: apply-terragrunt-${{ github.repository }}
+      # per runner group: one pending job is kept per group, so prod and dev would push each other out
+      group: apply-terragrunt-${{ github.repository }}-${{ inputs.runner_group }}
       cancel-in-progress: false
     env:
       TF_IN_AUTOMATION: "1"
@@ -107,8 +112,11 @@ jobs:
         id: units
         env:
           UNITS: ${{ inputs.units }}
+          KUBE_CONTEXT: ${{ inputs.kube_context }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
+          [[ $KUBE_CONTEXT != *-prod || $STOP_ON_WEAKER = true ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
           units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
           [ -n "$units" ] || { echo "no units listed"; exit 1; }
           while IFS= read -r u; do
@@ -178,7 +186,7 @@ jobs:
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
 
-      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@cddb1b3936b389f1789c71fb51a3ff5bbf5cda1a # pinned: a tag named main would win over the branch
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@98374172024bdf43ab761dceeef773dc48897772 # pinned: a tag named main would win over the branch
         if: steps.tip.outputs.current == 'true'
 
       - name: Stop on a delete or replace of anything but the allowed types, before anything is applied
@@ -187,18 +195,24 @@ jobs:
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
           # the gate is used again per unit right before its apply, on a plan made after its dependencies were applied
           rc=0; python3 -I "$RUNNER_TEMP/gate.py" $UNITS || rc=$?
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
-          [ "$rc" = 0 ] && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
+          [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" $UNITS
+          if [ "$rc" = 0 ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Nothing to apply::$GITHUB_SHA"
+          fi
 
       - name: Apply in the listed order (dependencies first), each on a fresh plan through the same gate
         if: steps.tip.outputs.current == 'true' && (steps.changed.outputs.any == 'true')
         env:
           UNITS: ${{ steps.units.outputs.list }}
           ALLOWED: ${{ inputs.delete_allowed_types }}
+          STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
           while IFS= read -r u; do
@@ -206,8 +220,11 @@ jobs:
             rc=0; python3 -I "$RUNNER_TEMP/gate.py" "$u" || rc=$?
             [ "$rc" = 3 ] && continue
             [ "$rc" = 0 ] || exit 1
+            [ "$STOP_ON_WEAKER" != true ] || python3 -I "$RUNNER_TEMP/weaker.py" "$u"
             # stdout carries the Outputs: block; the summary already names every change
             (cd "$u" && terragrunt apply -lock-timeout=5m tfplan >/dev/null)
+            # an annotation: the on-call's watcher reads it through the API and compares the live objects
+            echo "::notice title=Applied::$GITHUB_SHA $u: $(jq -r '[.resource_changes[] | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | .address] | join(", ")' "$u/plan.json")"
           done <<<"$UNITS"
 
       - name: The next plan of every unit is empty

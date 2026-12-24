@@ -22,6 +22,6 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
     if hits:
         f.write("Not applied: delete or replace outside %s needs the owner:\n%s\n" % (" ".join(sorted(allowed)), "\n".join(hits)))
 if hits:
-    print("::error::not applied: delete or replace outside the allowed types: " + "; ".join(hits[:20]))
+    print("::error title=Not applied::delete or replace outside the allowed types: " + "; ".join(hits[:20]))
     sys.exit(1)
 sys.exit(0 if changed else 3)
