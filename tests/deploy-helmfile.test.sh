@@ -40,6 +40,37 @@ pstep() { local at=$1; shift; git -C "$G" checkout -q --detach "$at"; (cd "$G" &
 pstep "$tip" EVENT=push VERSION="1.2.3-${tip:0:7}" && ok "a merge at the tip of main deploys" || { bad "merge at tip"; cat "$T/plog"; }
 pstep "$old" EVENT=push VERSION="1.2.3-${old:0:7}" && { bad "a re-run of an older merge deployed"; cat "$T/plog"; } || ok "refused: a re-run of a merge main has moved past"
 pstep "$old" EVENT=workflow_dispatch VERSION="1.2.3-${old:0:7}" && ok "a manual deploy of an older commit (rollback) still deploys" || { bad "rollback"; cat "$T/plog"; }
+# --- an older build of a branch does not replace a newer one on dev
+python3 - "$WF" > "$T/newest.sh" <<'PY'
+import sys, yaml
+job = yaml.safe_load(open(sys.argv[1]))["jobs"]
+step = next(s for s in job["fetch_version"]["steps"] if s.get("id") == "newest")
+assert step["if"] == "${{ needs.gate.outputs.prod != 'true' && github.event_name == 'workflow_run' }}", step["if"]
+assert "needs.gate.outputs.prod != 'true' && needs.fetch_version.outputs.outdated != 'true' || needs.gate.outputs.prod == 'true' && (" in job["deploy"]["if"]
+print(step["run"], end="")
+PY
+mkdir -p "$T/ghbin" "$T/api"
+# gh: "compare" prints the commits, "check-runs" the runs of one commit; a missing file is a failed call
+cat > "$T/ghbin/gh" <<'SH'
+#!/bin/sh
+for a in "$@"; do case $a in */compare/*) exec cat "$API/compare" ;; */commits/*/check-runs*) c=${a#*/commits/}; echo "$c" >> "$API/asked"; exec cat "$API/${c%%/*}" ;; esac; done; exit 1
+SH
+chmod +x "$T/ghbin/gh"
+runs() { printf '[{"name":"chirp:version","conclusion":"%s","check_suite":{"id":7}},{"name":"build / publish-version","conclusion":%s,"check_suite":{"id":7}},{"name":"deploy / x","conclusion":"failure","check_suite":{"id":8}}]' "$1" "$2"; }
+newest() { : > "$T/out"; (cd "$T" && PATH="$T/ghbin:$PATH" API=$T/api REPO=o/r BRANCH=dev SHA=aaaaaaa VERSION=${V:-aaaaaaa} GITHUB_OUTPUT=$T/out bash "$T/newest.sh" > "$T/nlog" 2>&1); }
+is() { if newest && [ "$(cat "$T/out")" = "$1" ] && grep -qF -- "$3" <<<"$(cat "$T/nlog") "; then ok "newest: $2"; else bad "newest: $2"; cat "$T/out" "$T/nlog"; fi; }
+A=$T/api; : > "$A/compare"; is "" "the last commit of the branch deploys" ""
+printf 'bbbbbbb aaaaaaa\n' > "$A/compare"; runs success '"success"' > "$A/bbbbbbb"; is "outdated=true" "a newer build is ready" "older than bbbbbbb"
+runs success null > "$A/bbbbbbb"; is "" "the newer build still runs" ""
+runs success '"failure"' > "$A/bbbbbbb"; is "" "the newer build failed" ""
+echo '[]' > "$A/bbbbbbb"; is "" "the newer commit has no build yet" ""
+# f1 came with the merge bbbbbbb and was built by its pull request: that image does not deploy itself
+printf 'f1f1f1f 0000000\nbbbbbbb aaaaaaa\n' > "$A/compare"; runs success '"success"' > "$A/f1f1f1f"; : > "$A/asked"; is "" "a build of a merged branch does not count" ""
+grep -q f1f1f1f "$A/asked" && bad "newest: a merged branch was asked for" || ok "newest: only the merges of the branch are read"
+printf 'bbbbbbb aaaaaaa\nccccccc bbbbbbb\n' > "$A/compare"; echo '[]' > "$A/ccccccc"; runs success '"success"' > "$A/bbbbbbb"; is "outdated=true" "the middle one of three is ready" "older than bbbbbbb"
+rm "$A/ccccccc"; is "" "the builds cannot be read: deployed with a warning" "::warning::"
+rm "$A/compare"; is "" "the branch cannot be read: deployed with a warning" "::warning::"
+V=main is "" "another version than the commit of the build" "::warning::"
 # --- the deploy gate (render_policy_cmd): source before any helmfile call, then the render of the apply, then apply
 python3 -c '
 import yaml
