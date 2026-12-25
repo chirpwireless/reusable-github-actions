@@ -32,7 +32,7 @@ jobs:
         id: allowed
         shell: bash
         env:
-          SERVICES: "resource-inventory-service"
+          SERVICES: "resource-inventory-service sensor-query-service"
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           ENVIRONMENT: ${{ inputs.environment }}
