@@ -305,6 +305,8 @@ P
 allowed() { local want=$1 n=$2; shift 2; env -i PATH=/usr/bin:/bin REPO=chirpwireless/resource-inventory-service EVENT=workflow_dispatch ENVIRONMENT=prod "$@" bash "$T/allowed.sh" > "$T/log" 2>&1
   local rc=$?; { [ "$want" = yes ] && [ $rc -eq 0 ]; } || { [ "$want" = no ] && [ $rc -ne 0 ]; } && ok "list: $n" || { bad "list: $n (rc $rc)"; cat "$T/log"; }; }
 allowed yes "a listed service"
+allowed yes "the measurement service" REPO=chirpwireless/sensor-query-service
+allowed no "a measurement service suffix" REPO=chirpwireless/sensor-query-service-x
 allowed no "subscription" REPO=chirpwireless/subscription
 allowed no "a longer name" REPO=chirpwireless/resource-inventory-service-x
 allowed no "a part of a name" REPO=chirpwireless/resource
