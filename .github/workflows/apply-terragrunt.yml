@@ -113,10 +113,11 @@ jobs:
         env:
           UNITS: ${{ inputs.units }}
           KUBE_CONTEXT: ${{ inputs.kube_context }}
+          RUNNER_GROUP: ${{ inputs.runner_group }}
           STOP_ON_WEAKER: ${{ inputs.stop_on_weaker_policy }}
         run: |
           set -euo pipefail
-          [[ $KUBE_CONTEXT != *-prod || $STOP_ON_WEAKER = true ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
+          [[ $STOP_ON_WEAKER = true || ( ${KUBE_CONTEXT,,} != *-prod* && ${RUNNER_GROUP,,} != *-prod* ) ]] || { echo "::error::a prod cluster is applied only with stop_on_weaker_policy"; exit 1; }
           units=$(tr ' ' '\n' <<<"$UNITS" | sed '/^$/d')
           [ -n "$units" ] || { echo "no units listed"; exit 1; }
           while IFS= read -r u; do
@@ -186,7 +187,7 @@ jobs:
             (cd "$u" && terragrunt plan -out=tfplan -lock-timeout=5m >/dev/null && terragrunt show -json tfplan > plan.json)
           done <<<"$UNITS"
 
-      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@98374172024bdf43ab761dceeef773dc48897772 # pinned: a tag named main would win over the branch
+      - uses: chirpwireless/reusable-github-actions/.github/actions/terragrunt-gate@7cae08c7af28f7b011b12ce25aa8dc925085d27d # pinned: a tag named main would win over the branch
         if: steps.tip.outputs.current == 'true'
 
       - name: Stop on a delete or replace of anything but the allowed types, before anything is applied

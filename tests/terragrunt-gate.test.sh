@@ -55,10 +55,11 @@ P = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissi
 B = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "p"},
      "spec": {"policyName": "p", "validationActions": ["Deny", "Audit"], "paramRef": {"name": "t"},
               "matchResources": {"namespaceSelector": {"matchExpressions": [{"operator": "NotIn", "values": ["kube-system"]}]}}}}
-C = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "eso-path-table"}, "data": {"ns.prod": "a", "ns.idp": "b"}}
+C = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "eso-path-table"}, "data": {"ns.prod": "a", "ns.idp": "b", "crown-paths": "k/zitadel,k/x", "claimed-paths": "k/x,k/y"}}
 out, case = sys.argv[1:]
 b = copy.deepcopy(B if case.startswith("b-") else C if case.startswith("c-") else P)
 s = b.get("spec")
+if case == "c-claimed-first": b["data"]["claimed-paths"] = ""
 if case in ("b-stronger",): s["validationActions"] = ["Warn", "Audit"]
 if case == "ignore-default": del s["failurePolicy"]
 if case == "ignore-null": s["failurePolicy"] = None
@@ -82,6 +83,15 @@ if case == "b-label": a["metadata"]["labels"] = {"x": "y"}
 if case == "b-param": s["paramRef"]["name"] = "u"
 if case == "b-policy": s["policyName"] = "q"
 if case == "c-row": a["data"]["ns.prod"] = "a,z"
+if case == "c-new-row": a["data"]["ns.new"] = "a"
+if case == "c-crown": a["data"]["crown-paths"] = "k/x"
+if case == "c-reader": a["data"]["crown-readers"] = "prod/x:k/zitadel"
+if case == "c-no-crown": del a["data"]["crown-paths"]
+if case == "c-claimed-more": a["data"].update({"ns.prod": "a,k/z", "claimed-paths": "k/x,k/y,k/z"})
+if case == "c-claimed-first": a["data"].update({"ns.prod": "k/", "claimed-paths": "k/x"})
+if case == "c-claimed-less": a["data"]["claimed-paths"] = "k/x"
+if case == "c-no-data": del a["data"]
+if case == "c-immutable": a["immutable"] = True
 if case == "drift": s["validations"][0]["expression"] = "c"; live = "f2"
 if case == "drift-only": live = "f2"
 if case == "other-kind": a["kind"] = b["kind"] = "ClusterRole"; a["rules"] = []
@@ -108,6 +118,15 @@ if command -v terraform > /dev/null; then
   weaker 0 b-stronger "the binding changes, actions Warn+Audit -> Deny+Audit"
   weaker 0 b-label "the binding changes"
   weaker 0 c-row "rows change: ns.prod"
+  weaker 0 c-new-row "rows change: ns.new"
+  weaker 0 c-claimed-more "rows change: claimed-paths, ns.prod"
+  weaker 0 c-claimed-first "rows change: claimed-paths, ns.prod"
+  weaker 1 c-crown "row crown-paths changes"
+  weaker 1 c-reader "row crown-readers changes"
+  weaker 1 c-no-crown "row crown-paths changes"
+  weaker 1 c-claimed-less "row claimed-paths loses a path"
+  weaker 1 c-no-data "loses all its rows"
+  weaker 1 c-immutable "changes outside the rows"
   weaker 1 fewer "has fewer validations"
   weaker 1 ignore "failurePolicy is no longer Fail"
   weaker 1 ignore-default "failurePolicy is no longer Fail"
@@ -177,9 +196,11 @@ changed() { : > "$T/out"; (cd "$T" && RUNNER_TEMP="$T" UNITS="$1" ALLOWED= STOP_
 changed "noop empty" && grep -qxF '::notice title=Nothing to apply::abc' "$T/log" && grep -qx 'any=false' "$T/out" && ok "an empty plan leaves its own mark" || { bad "empty plan mark"; cat "$T/log"; }
 changed "noop w-text" && ! grep -q 'Nothing to apply' "$T/log" && grep -qx 'any=true' "$T/out" && ok "a plan with changes has no such mark" || { bad "changed plan"; cat "$T/log"; }
 apply b-warn text && bad "apply went past a weaker binding" || { [ ! -s "$T/applied" ] && grep -q '^::error title=Not applied::.*a-b-warn: kubectl_manifest.r\["p"\] no longer denies' "$T/log" && ok "apply: a weaker binding stops it with the name" || { bad "apply stop"; cat "$T/log"; }; }
-units() { (cd "$T" && mkdir -p u && touch u/terragrunt.hcl && UNITS=u KUBE_CONTEXT=$1 STOP_ON_WEAKER=$2 GITHUB_SHA=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null bash "$T/units.sh" > "$T/log" 2>&1); }
-units admin@hetzner-k3s-prod false && bad "prod without the check" || ok "prod without the check is refused"
-units admin@hetzner-k3s-prod true && units admin@hetzner-k3s-dev false && ok "prod with the check and dev pass" || { bad "units step"; cat "$T/log"; }
+units() { (cd "$T" && mkdir -p u && touch u/terragrunt.hcl && UNITS=u KUBE_CONTEXT=$1 STOP_ON_WEAKER=$2 RUNNER_GROUP=$3 GITHUB_SHA=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null bash "$T/units.sh" > "$T/log" 2>&1); }
+units admin@hetzner-k3s-prod false hetzner-k8s-apply && bad "prod without the check" || ok "prod without the check is refused"
+units admin@hetzner-k3s-prod-fsn1 false hetzner-k8s-apply && bad "a renamed prod context without the check" || ok "a renamed prod context without the check is refused"
+units admin@anything false Hetzner-k8s-apply-PROD && bad "the prod runners without the check" || ok "the prod runners without the check are refused"
+units admin@hetzner-k3s-prod true hetzner-k8s-apply-prod && units admin@hetzner-k3s-dev false hetzner-k8s-apply && ok "prod with the check and dev pass" || { bad "units step"; cat "$T/log"; }
 
 # both workflows take the gate by a full SHA (a tag named main would win over @main), and the pinned gate is the current one
 for w in apply-terragrunt plan-terragrunt; do

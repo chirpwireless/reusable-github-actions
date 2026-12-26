@@ -39,6 +39,20 @@ def policy(b, a):
         yield "has fewer validations"
 
 
+def table(b, a):
+    # only the rows of namespaces are for a reader; every other row is an exception to the check or a list of protected paths
+    bd, ad = b.get("data") or {}, a.get("data") or {}
+    if any(b.get(k) != a.get(k) for k in (set(b) | set(a)) - {"data"}):
+        yield "changes outside the rows"
+    if bd and not ad:
+        yield "loses all its rows"
+    for row in sorted(k for k in set(bd) | set(ad) if bd.get(k) != ad.get(k) and not k.startswith("ns.")):
+        if row != "claimed-paths":
+            yield "row %s changes" % row
+        elif not set((bd.get(row) or "").split(",")) - {""} <= set((ad.get(row) or "").split(",")):  # computed from the ns.* rows: it may only grow
+            yield "row claimed-paths loses a path"
+
+
 stops, notes = [], []
 for unit in sys.argv[1:]:
     with open(os.path.join(unit, "plan.json")) as f:
@@ -70,8 +84,9 @@ for unit in sys.argv[1:]:
                 if b != a:
                     notes.append("%s: the text of the check changes" % where)
             elif kind == "ConfigMap":
+                weaker += table(b, a)
                 bd, ad = b.get("data") or {}, a.get("data") or {}
-                if b != a:
+                if bd != ad:
                     notes.append("%s: rows change: %s" % (where, ", ".join(sorted(k for k in set(bd) | set(ad) if bd.get(k) != ad.get(k)))))
             else:
                 raise ValueError("%s is not a kind this check knows" % kind)
